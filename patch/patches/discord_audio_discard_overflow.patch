@@ -1,0 +1,39 @@
+diff --git media/base/audio_discard_helper.cc media/base/audio_discard_helper.cc
+index 2b63603c21b06c21659cae72b900c8253062daf5..4327b9c2d304d3dfa9bce7bab8a66e00de1d28be 100644
+--- media/base/audio_discard_helper.cc
++++ media/base/audio_discard_helper.cc
+@@ -161,7 +161,15 @@ bool AudioDiscardHelper::ProcessBuffers(const TimeInfo& time_info,
+       // frames already discarded.
+       const size_t frames_discarded_so_far =
+           original_frame_count - decoded_buffer->frame_count();
+-      CHECK_LE(frames_discarded_so_far, decoder_delay_);
++      // Corrupt or hostile containers can provide discard padding which
++      // discards more frames than the decoder delay allows. Drop the buffer
++      // instead of crashing the renderer (crbug.com/987121 precedent).
++      if (frames_discarded_so_far > decoder_delay_) {
++        DLOG(ERROR) << "Discarding " << frames_discarded_so_far
++                    << " frames exceeds decoder delay of " << decoder_delay_
++                    << "; dropping buffer.";
++        return false;
++      }
+       discard_start -= frames_discarded_so_far;
+     }
+ 
+@@ -184,6 +192,17 @@ bool AudioDiscardHelper::ProcessBuffers(const TimeInfo& time_info,
+     DCHECK(!discard_frames_);
+     discard_frames_ = start_frames_to_discard - frames_to_discard;
+ 
++    // Corrupt containers can request absurd carry-over discards (e.g. large
++    // negative Matroska DiscardPadding on many packets) which would starve
++    // the pipeline of decoded output indefinitely. Cap carry-over at a
++    // generous bound of 30 seconds of audio.
++    const size_t max_carryover = static_cast<size_t>(sample_rate_) * 30u;
++    if (discard_frames_ > max_carryover) {
++      DLOG(ERROR) << "Capping excessive discard carry-over of "
++                  << discard_frames_ << " frames to " << max_carryover << ".";
++      discard_frames_ = max_carryover;
++    }
++
+     DVLOG(1) << "Front discard of " << frames_to_discard << " out of "
+              << decoded_frames << " frames starting at " << discard_start;
+ 
