@@ -1,0 +1,268 @@
+diff --git content/app/content_main_runner_impl.cc content/app/content_main_runner_impl.cc
+index e74a6c2156e81f5592b63dba12bbc93aedd1d4b5..8bc29bcee71b4e2974b6ff6f1779b19b7420bab0 100644
+--- content/app/content_main_runner_impl.cc
++++ content/app/content_main_runner_impl.cc
+@@ -201,6 +201,9 @@
+ #include "content/public/common/zygote/zygote_handle.h"
+ #include "content/zygote/zygote_main.h"
+ #include "media/base/media_switches.h"
++#if BUILDFLAG(ENABLE_FFMPEG_VIDEO_DECODERS)
++#include "media/filters/ffmpeg_video_decoder.h"
++#endif
+ #endif
+ 
+ #if BUILDFLAG(IS_ANDROID)
+@@ -446,6 +449,11 @@ void PreSandboxInit() {
+ #endif
+   InitializeWebRtcModuleBeforeSandbox();
+   webnn::PreSandboxWebNNInitialization(/*is_gpu_process=*/false);
++#if BUILDFLAG(ENABLE_FFMPEG_VIDEO_DECODERS) && \
++    defined(MEDIA_FFMPEG_USE_LIBOPENH264)
++  // Ensure access to the embedder's OpenH264 before the sandbox is turned on.
++  media::FFmpegVideoDecoder::PreloadOpenH264BeforeSandbox();
++#endif
+ 
+ #if BUILDFLAG(BUILD_TFLITE_WITH_XNNPACK)
+   // cpuinfo needs to parse /proc/cpuinfo, or its equivalent.
+diff --git content/browser/renderer_host/render_process_host_impl.cc content/browser/renderer_host/render_process_host_impl.cc
+index 22bf8ff11537d76fe5777f7a74c5fdb7b7d89a42..34355a0b055b7995adf3c5fe8ee63a1ba84734d7 100644
+--- content/browser/renderer_host/render_process_host_impl.cc
++++ content/browser/renderer_host/render_process_host_impl.cc
+@@ -4045,6 +4045,13 @@ void RenderProcessHostImpl::PropagateBrowserCommandLineToRenderer(
+ #if BUILDFLAG(IS_OZONE)
+       switches::kOzonePlatform,
+ #endif
++#if BUILDFLAG(IS_LINUX)
++      // These switches name the OpenH264 library loaded before the sandbox
++      // starts.
++      switches::kEnableLibOpenH264,
++      switches::kOpenH264LibraryPath,
++      switches::kOpenH264LibrarySha256,
++#endif
+ #if defined(ENABLE_IPC_FUZZER)
+       switches::kIpcDumpDirectory,
+       switches::kIpcFuzzerTestcase,
+diff --git content/common/zygote/zygote_communication_linux.cc content/common/zygote/zygote_communication_linux.cc
+index 004426cb212ce5c18e41b190b305b4aedf85306d..a65274898e80041306b545b92d35244e0a2a0c57 100644
+--- content/common/zygote/zygote_communication_linux.cc
++++ content/common/zygote/zygote_communication_linux.cc
+@@ -272,6 +272,13 @@ void ZygoteCommunication::Init(ZygoteLaunchCallback launcher) {
+       sandbox::policy::switches::kDisableLandlockSandbox,
+       sandbox::policy::switches::kDisableSeccompFilterSandbox,
+       sandbox::policy::switches::kNoSandbox,
++      // media::switches::kEnableLibOpenH264, kOpenH264LibraryPath and
++      // kOpenH264LibrarySha256: the zygote loads the named library before its
++      // sandbox starts
++      // (media::FFmpegVideoDecoder::PreloadOpenH264BeforeSandbox).
++      "enable-libopenh264",
++      "openh264-library-path",
++      "openh264-library-sha256",
+   };
+   cmd_line.CopySwitchesFrom(browser_command_line, kForwardSwitches);
+ 
+diff --git media/base/media_switches.cc media/base/media_switches.cc
+index 9e219d53cad365d76ab098937d1570dd040c0365..8873d32c863f9942d49691510875d19a74bef609 100644
+--- media/base/media_switches.cc
++++ media/base/media_switches.cc
+@@ -319,6 +319,16 @@ const char kTrySupportedChannelLayouts[] = "try-supported-channel-layouts";
+ const char kWaveOutBuffers[] = "waveout-buffers";
+ #endif  // BUILDFLAG(IS_WIN)
+ 
++#if BUILDFLAG(IS_LINUX)
++// Decode H.264 with an OpenH264 library the embedder supplies at run time
++// (kEnableLibOpenH264). The library at kOpenH264LibraryPath is loaded
++// before the sandbox starts, and only if its SHA-256 equals
++// kOpenH264LibrarySha256.
++const char kEnableLibOpenH264[] = "enable-libopenh264";
++const char kOpenH264LibraryPath[] = "openh264-library-path";
++const char kOpenH264LibrarySha256[] = "openh264-library-sha256";
++#endif  // BUILDFLAG(IS_LINUX)
++
+ #if BUILDFLAG(USE_CRAS)
+ // Enforce system audio echo cancellation.
+ const char kSystemAecEnabled[] = "system-aec-enabled";
+diff --git media/base/media_switches.h media/base/media_switches.h
+index 5f3c3bdb4725cebc6c44326c5b2a18e6735b0a88..003bb6c55ede1bcaeefb7ee099a587d136162dea 100644
+--- media/base/media_switches.h
++++ media/base/media_switches.h
+@@ -105,6 +105,12 @@ MEDIA_EXPORT extern const char kTrySupportedChannelLayouts[];
+ MEDIA_EXPORT extern const char kWaveOutBuffers[];
+ #endif  // BUILDFLAG(IS_WIN)
+ 
++#if BUILDFLAG(IS_LINUX)
++MEDIA_EXPORT extern const char kEnableLibOpenH264[];
++MEDIA_EXPORT extern const char kOpenH264LibraryPath[];
++MEDIA_EXPORT extern const char kOpenH264LibrarySha256[];
++#endif  // BUILDFLAG(IS_LINUX)
++
+ #if BUILDFLAG(USE_CRAS)
+ MEDIA_EXPORT extern const char kSystemAecEnabled[];
+ MEDIA_EXPORT extern const char kUseCras[];
+diff --git media/ffmpeg/ffmpeg_common.cc media/ffmpeg/ffmpeg_common.cc
+index 1eeaafafaf779b6b13193b369bcae4b180525918..c04c50d407b3ad352d47f699e57c0802d66f4bc6 100644
+--- media/ffmpeg/ffmpeg_common.cc
++++ media/ffmpeg/ffmpeg_common.cc
+@@ -65,7 +65,9 @@ VideoColorSpace GetGuessedColorSpace(const VideoColorSpace& color_space) {
+ const char* GetAllowedVideoDecoders() {
+   // This should match the configured lists in //third_party/ffmpeg.
+ #if BUILDFLAG(USE_PROPRIETARY_CODECS) && BUILDFLAG(ENABLE_FFMPEG_VIDEO_DECODERS)
+-  return "h264";
++  // Discord's FFmpeg build has no h264 decoder; on Linux x64 H.264 decodes
++  // through the libopenh264 wrapper (see FFmpegVideoDecoder).
++  return "h264,libopenh264";
+ #else
+   return "";
+ #endif
+diff --git media/filters/BUILD.gn media/filters/BUILD.gn
+index f97b5a36722b822cbddb3f42b0c0b54fb55f19de..32d4130af9d5253d9a1a51f6fc43dbe7e695d534 100644
+--- media/filters/BUILD.gn
++++ media/filters/BUILD.gn
+@@ -226,6 +226,7 @@ source_set("filters") {
+         "ffmpeg_video_decoder.cc",
+         "ffmpeg_video_decoder.h",
+       ]
++      deps += [ "//crypto" ]
+     }
+ 
+     if (is_android) {
+diff --git media/filters/ffmpeg_video_decoder.cc media/filters/ffmpeg_video_decoder.cc
+index 3e351538d12f075224fa840d24a75ca99f117faf..33aea78086ea357d45c658274ad2b289dbd6b056 100644
+--- media/filters/ffmpeg_video_decoder.cc
++++ media/filters/ffmpeg_video_decoder.cc
+@@ -31,6 +31,27 @@
+ #include "media/ffmpeg/ffmpeg_decoding_loop.h"
+ #include "media/filters/ffmpeg_glue.h"
+ 
++#if defined(MEDIA_FFMPEG_USE_LIBOPENH264)
++#include <string>
++#include <vector>
++
++#include "base/command_line.h"
++#include "base/files/file.h"
++#include "base/files/file_path.h"
++#include "base/logging.h"
++#include "base/strings/string_number_conversions.h"
++#include "base/strings/string_util.h"
++#include "base/strings/stringprintf.h"
++#include "crypto/hash.h"
++
++// third_party/ffmpeg/libavcodec/libopenh264.c: the library is loaded once per
++// process and the result is kept.
++extern "C" {
++void ff_libopenh264_set_library_path(const char* path);
++int ff_libopenh264_load_library(void* logctx);
++}
++#endif  // defined(MEDIA_FFMPEG_USE_LIBOPENH264)
++
+ namespace media {
+ 
+ namespace {
+@@ -118,8 +139,65 @@ static void ReleaseVideoBufferImpl(void* opaque, uint8_t* data) {
+ // static
+ bool FFmpegVideoDecoder::IsCodecSupported(VideoCodec codec) {
+   // We only build support for H.264.
+-  return codec == VideoCodec::kH264 && IsDecoderBuiltInVideoCodec(codec);
++  if (codec != VideoCodec::kH264 || !IsDecoderBuiltInVideoCodec(codec)) {
++    return false;
++  }
++#if defined(MEDIA_FFMPEG_USE_LIBOPENH264)
++  // Only the library PreloadOpenH264BeforeSandbox() verified and loaded; with
++  // no path set, this never tries to load anything itself.
++  return ff_libopenh264_load_library(nullptr) == 0;
++#else
++  // Discord's FFmpeg has no H.264 decoder elsewhere: H.264 is decoded by the
++  // platform (VideoToolbox, VA-API, Media Foundation).
++  return avcodec_find_decoder(AV_CODEC_ID_H264) != nullptr;
++#endif
++}
++
++#if defined(MEDIA_FFMPEG_USE_LIBOPENH264)
++// static
++void FFmpegVideoDecoder::PreloadOpenH264BeforeSandbox() {
++  const base::CommandLine& command_line =
++      *base::CommandLine::ForCurrentProcess();
++  if (!command_line.HasSwitch(switches::kEnableLibOpenH264)) {
++    return;
++  }
++  const base::FilePath path =
++      command_line.GetSwitchValuePath(switches::kOpenH264LibraryPath);
++  const std::string expected = base::ToLowerASCII(
++      command_line.GetSwitchValueASCII(switches::kOpenH264LibrarySha256));
++  if (!path.IsAbsolute() || expected.size() != 2 * crypto::hash::kSha256Size) {
++    LOG(ERROR) << "OpenH264 not loaded: --" << switches::kEnableLibOpenH264
++               << " needs an absolute --" << switches::kOpenH264LibraryPath
++               << " and a hex --" << switches::kOpenH264LibrarySha256;
++    return;
++  }
++  base::File file(path, base::File::FLAG_OPEN | base::File::FLAG_READ);
++  const int64_t length = file.IsValid() ? file.GetLength() : -1;
++  if (length <= 0) {
++    LOG(ERROR) << "OpenH264 not loaded: can't read " << path;
++    return;
++  }
++  std::vector<uint8_t> bytes(static_cast<size_t>(length));
++  if (!file.ReadAndCheck(0, bytes)) {
++    LOG(ERROR) << "OpenH264 not loaded: can't read " << path;
++    return;
++  }
++  if (base::ToLowerASCII(base::HexEncode(crypto::hash::Sha256(bytes))) !=
++      expected) {
++    LOG(ERROR) << "OpenH264 not loaded: " << path
++               << " doesn't match --" << switches::kOpenH264LibrarySha256;
++    return;
++  }
++  // Load the file that was hashed, through the open descriptor, so it can't
++  // be replaced in between. The mapping outlives the descriptor.
++  const std::string fd_path =
++      base::StringPrintf("/proc/self/fd/%d", file.GetPlatformFile());
++  ff_libopenh264_set_library_path(fd_path.c_str());
++  if (ff_libopenh264_load_library(nullptr) != 0) {
++    LOG(ERROR) << "OpenH264 not loaded: " << path << " isn't a usable OpenH264";
++  }
+ }
++#endif  // defined(MEDIA_FFMPEG_USE_LIBOPENH264)
+ 
+ FFmpegVideoDecoder::FFmpegVideoDecoder(std::unique_ptr<MediaLog> media_log)
+     : media_log_(std::move(media_log)) {
+diff --git media/filters/ffmpeg_video_decoder.h media/filters/ffmpeg_video_decoder.h
+index 75dce31eb75a97eb4aa2c4bd2c3ae5a599757a46..75fca25aace7fc9ae9dff9f1ec8fc08c111b0a77 100644
+--- media/filters/ffmpeg_video_decoder.h
++++ media/filters/ffmpeg_video_decoder.h
+@@ -13,12 +13,21 @@
+ #include "base/memory/scoped_refptr.h"
+ #include "base/sequence_checker.h"
+ #include "base/types/id_type.h"
++#include "build/build_config.h"
+ #include "media/base/frame_buffer_pool.h"
+ #include "media/base/hdr_metadata_reordering_map.h"
+ #include "media/base/supported_video_decoder_config.h"
+ #include "media/base/video_decoder.h"
+ #include "media/base/video_decoder_config.h"
+ #include "media/ffmpeg/ffmpeg_deleters.h"
++#include "media/media_buildflags.h"
++
++// FFmpeg's libopenh264 wrapper is configured in only for Chrome-branded Linux
++// x64 builds (media/ffmpeg/scripts/build_ffmpeg.py).
++#if BUILDFLAG(IS_LINUX) && defined(ARCH_CPU_X86_64) && \
++    BUILDFLAG(USE_PROPRIETARY_CODECS)
++#define MEDIA_FFMPEG_USE_LIBOPENH264 1
++#endif
+ 
+ struct AVCodecContext;
+ struct AVFrame;
+@@ -33,6 +42,15 @@ class MEDIA_EXPORT FFmpegVideoDecoder : public VideoDecoder {
+  public:
+   static bool IsCodecSupported(VideoCodec codec);
+ 
++#if defined(MEDIA_FFMPEG_USE_LIBOPENH264)
++  // Loads the OpenH264 library the embedder passed with --enable-libopenh264,
++  // --openh264-library-path and --openh264-library-sha256.
++  // A sandboxed process can't open it, so this runs before the sandbox
++  // starts. Without a verified library, H.264 is not supported by this
++  // decoder.
++  static void PreloadOpenH264BeforeSandbox();
++#endif
++
+   explicit FFmpegVideoDecoder(std::unique_ptr<MediaLog> media_log);
+ 
+   FFmpegVideoDecoder(const FFmpegVideoDecoder&) = delete;
