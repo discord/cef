@@ -1,0 +1,31 @@
+diff --git chrome/browser/webauthn/chrome_web_authentication_delegate.cc chrome/browser/webauthn/chrome_web_authentication_delegate.cc
+index 6fc50b6960f3fa449e9ed7886acc711aaad4a482..428c3423cb9f274fd7440b8250019d824509977c 100644
+--- chrome/browser/webauthn/chrome_web_authentication_delegate.cc
++++ chrome/browser/webauthn/chrome_web_authentication_delegate.cc
+@@ -393,6 +393,17 @@ ChromeWebAuthenticationDelegate::TouchIdAuthenticatorConfigForProfile(
+     Profile* profile) {
+   constexpr char kKeychainAccessGroup[] =
+       MAC_TEAM_IDENTIFIER_STRING "." MAC_BUNDLE_IDENTIFIER_STRING ".webauthn";
++  // An embedder signed with its own team ID names the access group its
++  // `keychain-access-groups` entitlement holds, as Electron's
++  // app.configureWebAuthn({touchID: {keychainAccessGroup}}) does.
++  constexpr char kKeychainAccessGroupSwitch[] =
++      "webauthn-touch-id-keychain-access-group";
++  std::string keychain_access_group =
++      base::CommandLine::ForCurrentProcess()->GetSwitchValueASCII(
++          kKeychainAccessGroupSwitch);
++  if (keychain_access_group.empty()) {
++    keychain_access_group = kKeychainAccessGroup;
++  }
+ 
+   std::string metadata_secret = profile->GetPrefs()->GetString(
+       webauthn::pref_names::kWebAuthnTouchIdMetadataSecretPrefName);
+@@ -405,7 +416,7 @@ ChromeWebAuthenticationDelegate::TouchIdAuthenticatorConfigForProfile(
+   }
+ 
+   return TouchIdAuthenticatorConfig{
+-      .keychain_access_group = kKeychainAccessGroup,
++      .keychain_access_group = std::move(keychain_access_group),
+       .metadata_secret = std::move(metadata_secret)};
+ }
+ 
