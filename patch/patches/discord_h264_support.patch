@@ -1,0 +1,69 @@
+diff --git content/renderer/media/render_media_client.cc content/renderer/media/render_media_client.cc
+index f53f8ef9401ad0c9367c33a00a3518cadea4a57f..4d736c49efcd45880fe2e38c6cf037168f342084 100644
+--- content/renderer/media/render_media_client.cc
++++ content/renderer/media/render_media_client.cc
+@@ -16,10 +16,15 @@
+ #include "media/base/media_switches.h"
+ #include "media/base/supported_types.h"
+ #include "media/base/video_color_space.h"
++#include "media/media_buildflags.h"
+ #include "media/mojo/buildflags.h"
+ #include "media/video/video_encode_accelerator.h"
+ #include "ui/display/display_switches.h"
+ 
++#if BUILDFLAG(ENABLE_FFMPEG_VIDEO_DECODERS)
++#include "media/filters/ffmpeg_video_decoder.h"
++#endif
++
+ namespace {
+ 
+ #if BUILDFLAG(PLATFORM_HAS_OPTIONAL_HEVC_DECODE_SUPPORT)
+@@ -182,6 +187,17 @@ bool RenderMediaClient::IsDecoderSupportedVideoType(
+   }
+ #endif  // BUILDFLAG(PLATFORM_HAS_OPTIONAL_HEVC_DECODE_SUPPORT)
+ 
++#if BUILDFLAG(ENABLE_FFMPEG_VIDEO_DECODERS)
++  // H.264 is supported only if something here can decode it: FFmpeg (a
++  // sideloaded OpenH264, or FFmpeg's own decoder where it is built in) or a
++  // platform decoder. Otherwise pages would be told yes and then fail to play.
++  if (type.codec == media::VideoCodec::kH264 &&
++      !media::FFmpegVideoDecoder::IsCodecSupported(media::VideoCodec::kH264) &&
++      !media::IsPlatformDecoderSupportedVideoProfile(type.profile)) {
++    return false;
++  }
++#endif  // BUILDFLAG(ENABLE_FFMPEG_VIDEO_DECODERS)
++
+   return GetContentClient()->renderer()->IsDecoderSupportedVideoType(type);
+ }
+ 
+diff --git media/base/supported_types.cc media/base/supported_types.cc
+index efc7246c8cd3eb05e245c2ee97f616bb1b630c55..2cb096a2791e91226b99cbaef745c098f7333e33 100644
+--- media/base/supported_types.cc
++++ media/base/supported_types.cc
+@@ -622,6 +622,10 @@ void UpdateDefaultDecoderSupportedVideoProfiles(
+   GetSupplementalDecoderVideoProfileCache()->UpdateCache(profiles);
+ }
+ 
++bool IsPlatformDecoderSupportedVideoProfile(VideoCodecProfile profile) {
++  return GetSupplementalDecoderVideoProfileCache()->IsProfileSupported(profile);
++}
++
+ void UpdateDefaultDecoderSupportedAudioTypes(
+     const base::flat_set<AudioType>& types) {
+   GetSupplementalDecoderAudioTypeCache()->UpdateCache(types);
+diff --git media/base/supported_types.h media/base/supported_types.h
+index 1b81a1524494f54f32448b694b299b5e720b9176..c8c942ea26609654027d4b617367d6695590e6a4 100644
+--- media/base/supported_types.h
++++ media/base/supported_types.h
+@@ -46,6 +46,11 @@ MEDIA_EXPORT bool MayHaveAndAllowSelectOSSoftwareEncoder(VideoCodec codec);
+ MEDIA_EXPORT void UpdateDefaultDecoderSupportedVideoProfiles(
+     const base::flat_set<VideoCodecProfile>& profiles);
+ 
++// Whether |profile| is among the platform decoder profiles given to
++// UpdateDefaultDecoderSupportedVideoProfiles().
++MEDIA_EXPORT bool IsPlatformDecoderSupportedVideoProfile(
++    VideoCodecProfile profile);
++
+ // This function lets the caller add additional audio decoder codec and profile
+ // to those supported by default. Used primarily to add platform supported
+ // codecs once support is known.
