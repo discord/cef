@@ -1,0 +1,54 @@
+diff --git content/browser/media/media_devices_util.cc content/browser/media/media_devices_util.cc
+index f087f323bc1c65907697a34e002eb44a35380054..427e7ba0a9dd4dfa8707bce7456f8c85ffd22b28 100644
+--- content/browser/media/media_devices_util.cc
++++ content/browser/media/media_devices_util.cc
+@@ -185,6 +185,12 @@ blink::WebMediaDeviceInfoArray TranslateMediaDeviceInfoArray(
+     const MediaDeviceSaltAndOrigin& salt_and_origin,
+     const blink::WebMediaDeviceInfoArray& device_infos) {
+   blink::WebMediaDeviceInfoArray result;
++  // Discord: a frame without permission for a device kind sees none of it,
++  // not the spec's one anonymous entry, so it can't tell whether the kind
++  // exists.
++  if (!has_permission) {
++    return result;
++  }
+   for (const auto& device_info : device_infos) {
+     result.push_back(
+         TranslateMediaDeviceInfo(has_permission, salt_and_origin, device_info));
+diff --git content/browser/renderer_host/media/media_devices_manager.cc content/browser/renderer_host/media/media_devices_manager.cc
+index da86c44a2a04890259b3c68055c728e867712a50..2fa1eb0bc06a66084bf6174c6676191ff656ae7b 100644
+--- content/browser/renderer_host/media/media_devices_manager.cc
++++ content/browser/renderer_host/media/media_devices_manager.cc
+@@ -1208,11 +1208,12 @@ void MediaDevicesManager::OnDevicesEnumeratedAndRanked(
+     if (!requested_types[i])
+       continue;
+ 
++    // Discord: a frame without permission for a device kind sees none of it,
++    // not the spec's one anonymous entry.
++    if (!has_permissions[i]) {
++      continue;
++    }
+     for (const auto& device_info : enumeration[i]) {
+-      if (!has_permissions[i] && !translation[i].empty()) {
+-        break;
+-      }
+-
+       translation[i].push_back(TranslateMediaDeviceInfo(
+           has_permissions[i], salt_and_origin, device_info));
+     }
+@@ -1220,12 +1221,12 @@ void MediaDevicesManager::OnDevicesEnumeratedAndRanked(
+ 
+   // Expose devices authorized by selectAudioOutput.
+   if (!audio_device_origin_map_.empty() &&
++      requested_types[static_cast<size_t>(
++          MediaDeviceType::kMediaAudioOutput)] &&
+       !has_permissions[static_cast<size_t>(
+           MediaDeviceType::kMediaAudioInput)] &&
+       translation[static_cast<size_t>(MediaDeviceType::kMediaAudioOutput)]
+-              .size() == 1 &&
+-      translation[static_cast<size_t>(MediaDeviceType::kMediaAudioOutput)][0]
+-          .device_id.empty()) {
++          .empty()) {
+     translation[static_cast<size_t>(MediaDeviceType::kMediaAudioOutput)]
+         .clear();
+     auto authorized_devices =
