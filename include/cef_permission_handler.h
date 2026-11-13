@@ -144,6 +144,29 @@ class CefPermissionHandler : public virtual CefBaseRefCounted {
       CefRefPtr<CefBrowser> browser,
       uint64_t prompt_id,
       cef_permission_request_result_t result) {}
+
+#if CEF_API_ADDED(15601)
+  ///
+  /// Called to find which capture devices the frame at |requesting_origin| may
+  /// use, with Alloy style. Return a combination of
+  /// CEF_MEDIA_PERMISSION_DEVICE_AUDIO_CAPTURE and
+  /// CEF_MEDIA_PERMISSION_DEVICE_VIDEO_CAPTURE; other values are ignored. The
+  /// result is the most a frame ever gets: a getUserMedia() request for a
+  /// device kind the frame isn't granted is denied without calling
+  /// OnRequestMediaAccessPermission, and permission checks answer from it, so
+  /// enumerateDevices() lists no device of an ungranted kind and labels only
+  /// those of a granted one. The default grants nothing. This method may be
+  /// called often and must answer synchronously. It is not called if the
+  /// "--enable-media-stream" command-line switch is used to grant all
+  /// permissions.
+  ///
+  /*--cef(added=15601)--*/
+  virtual uint32_t GetMediaAccessGrant(CefRefPtr<CefBrowser> browser,
+                                       CefRefPtr<CefFrame> frame,
+                                       const CefString& requesting_origin) {
+    return CEF_MEDIA_PERMISSION_NONE;
+  }
+#endif
 };
 
 #endif  // CEF_INCLUDE_CEF_PERMISSION_HANDLER_H_

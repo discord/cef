@@ -13,6 +13,8 @@
 #include "cef/libcef/common/cef_switches.h"
 #include "chrome/browser/media/webrtc/media_capture_devices_dispatcher.h"
 #include "third_party/blink/public/mojom/mediastream/media_stream.mojom.h"
+#include "url/gurl.h"
+#include "url/origin.h"
 
 namespace media_access_query {
 
@@ -348,14 +350,61 @@ bool CheckCommandLinePermission() {
   return command_line->HasSwitch(switches::kEnableMediaStream);
 }
 
+constexpr uint32_t kDevicePermissions =
+    CEF_MEDIA_PERMISSION_DEVICE_AUDIO_CAPTURE |
+    CEF_MEDIA_PERMISSION_DEVICE_VIDEO_CAPTURE;
+
+// The capture devices the client lets |origin| use in |frame|: none without a
+// client or permission handler.
+uint32_t GetDeviceGrant(CefBrowserHostBase* browser,
+                        CefRefPtr<CefFrame> frame,
+                        const GURL& origin) {
+  CEF_REQUIRE_UIT();
+  auto client = browser->GetClient();
+  if (!client) {
+    return CEF_MEDIA_PERMISSION_NONE;
+  }
+  auto handler = client->GetPermissionHandler();
+  if (!handler) {
+    return CEF_MEDIA_PERMISSION_NONE;
+  }
+  return handler->GetMediaAccessGrant(browser, frame, origin.spec()) &
+         kDevicePermissions;
+}
+
 }  // namespace
 
 bool CheckMediaAccessPermission(CefBrowserHostBase* browser,
                                 content::RenderFrameHost* render_frame_host,
                                 const url::Origin& security_origin,
                                 blink::mojom::MediaStreamType type) {
-  // Always allowed here. RequestMediaAccessPermission will be called.
-  return true;
+  CEF_REQUIRE_UIT();
+  if (CheckCommandLinePermission()) {
+    return true;
+  }
+
+  uint32_t needed;
+  switch (type) {
+    case blink::mojom::MediaStreamType::DEVICE_AUDIO_CAPTURE:
+      needed = CEF_MEDIA_PERMISSION_DEVICE_AUDIO_CAPTURE;
+      break;
+    case blink::mojom::MediaStreamType::DEVICE_VIDEO_CAPTURE:
+      needed = CEF_MEDIA_PERMISSION_DEVICE_VIDEO_CAPTURE;
+      break;
+    default:
+      // Other kinds (screen, tab) go through RequestMediaAccessPermission.
+      return true;
+  }
+
+  CefRefPtr<CefFrame> frame;
+  if (render_frame_host) {
+    frame = browser->GetFrameForHost(render_frame_host);
+  }
+  if (!frame) {
+    frame = browser->GetMainFrame();
+  }
+  return (GetDeviceGrant(browser, frame, security_origin.GetURL()) & needed) ==
+         needed;
 }
 
 content::MediaResponseCallback RequestMediaAccessPermission(
@@ -373,6 +422,25 @@ content::MediaResponseCallback RequestMediaAccessPermission(
     return base::NullCallback();
   }
 
+  auto frame = browser->GetFrameForGlobalId(content::GlobalRenderFrameHostId(
+      request.render_process_id, request.render_frame_id));
+  if (!frame) {
+    frame = browser->GetMainFrame();
+  }
+
+  if (default_disallow) {
+    // A device kind the client doesn't grant this origin is denied here, before
+    // the client is asked.
+    const uint32_t requested_devices =
+        query.requested_permissions() & kDevicePermissions;
+    if (requested_devices &&
+        (GetDeviceGrant(browser, frame, request.security_origin) &
+         requested_devices) != requested_devices) {
+      query.ExecuteCallback(CEF_MEDIA_PERMISSION_NONE);
+      return base::NullCallback();
+    }
+  }
+
   bool handled = false;
 
   if (auto client = browser->GetClient()) {
@@ -381,12 +449,6 @@ content::MediaResponseCallback RequestMediaAccessPermission(
       CefRefPtr<CefMediaAccessCallbackImpl> callbackImpl(
           new CefMediaAccessCallbackImpl(std::move(query)));
 
-      auto frame =
-          browser->GetFrameForGlobalId(content::GlobalRenderFrameHostId(
-              request.render_process_id, request.render_frame_id));
-      if (!frame) {
-        frame = browser->GetMainFrame();
-      }
       handled = handler->OnRequestMediaAccessPermission(
           browser, frame, request.security_origin.spec(), requested_permissions,
           callbackImpl.get());
