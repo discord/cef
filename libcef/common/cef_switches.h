@@ -40,6 +40,7 @@ extern const char kDisableTextAreaResize[];
 extern const char kDisableTabToLinks[];
 extern const char kPersistSessionCookies[];
 extern const char kEnableMediaStream[];
+extern const char kEnableWindowlessPictureInPicture[];
 extern const char kEnableSpeechInput[];
 extern const char kEnableProfanityFilter[];
 extern const char kDisableSpellChecking[];

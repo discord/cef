@@ -480,8 +480,13 @@ bool AlloyBrowserHostImpl::IsVisible() const {
 }
 
 bool AlloyBrowserHostImpl::IsPictureInPictureSupported() const {
-  // Not currently supported with OSR.
-  return !IsWindowless();
+  // Off by default with OSR: the picture-in-picture window is a native
+  // window CEF creates itself, outside the client's view.
+  if (IsWindowless()) {
+    return base::CommandLine::ForCurrentProcess()->HasSwitch(
+        switches::kEnableWindowlessPictureInPicture);
+  }
+  return true;
 }
 
 void AlloyBrowserHostImpl::WindowDestroyed() {

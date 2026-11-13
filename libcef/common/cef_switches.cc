@@ -72,6 +72,10 @@ const char kPersistSessionCookies[] = "persist-session-cookies";
 // Enable media (WebRTC audio/video) streaming.
 const char kEnableMediaStream[] = "enable-media-stream";
 
+// Let windowless (off-screen) browsers open a video picture-in-picture window.
+const char kEnableWindowlessPictureInPicture[] =
+    "enable-windowless-picture-in-picture";
+
 // Enable speech input (x-webkit-speech).
 const char kEnableSpeechInput[] = "enable-speech-input";
 
