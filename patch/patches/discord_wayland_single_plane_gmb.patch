@@ -1,0 +1,105 @@
+diff --git ui/gfx/linux/gbm_device.h ui/gfx/linux/gbm_device.h
+index 044ad0ada19fa596de208e2e0719739d4bdd3f44..139ad1675b5aab0547f045ef6e8d7a2f58ce83f4 100644
+--- ui/gfx/linux/gbm_device.h
++++ ui/gfx/linux/gbm_device.h
+@@ -35,6 +35,13 @@ class GbmDevice {
+       gfx::NativePixmapHandle handle) = 0;
+ 
+   virtual bool CanCreateBufferForFormat(uint32_t format) = 0;
++
++  // The number of memory planes a buffer of `format` with `modifier` has,
++  // including metadata planes such as compression control surfaces. Negative
++  // when unknown.
++  virtual int GetFormatModifierPlaneCount(uint32_t format, uint64_t modifier) {
++    return -1;
++  }
+ };
+ 
+ }  // namespace ui
+diff --git ui/gfx/linux/gbm_wrapper.cc ui/gfx/linux/gbm_wrapper.cc
+index 6020a6081e961a92b5c04c04a5c60b416d7db313..c2fb3ba7947356315b792da6f9b840c000957293 100644
+--- ui/gfx/linux/gbm_wrapper.cc
++++ ui/gfx/linux/gbm_wrapper.cc
+@@ -474,6 +474,12 @@ class Device final : public ui::GbmDevice {
+     return GetSupportedGbmFlags(format) != 0;
+   }
+ 
++  int GetFormatModifierPlaneCount(uint32_t format,
++                                  uint64_t modifier) override {
++    return gbm_device_get_format_modifier_plane_count(device_.get(), format,
++                                                      modifier);
++  }
++
+ #if defined(MINIGBM)
+   int GetSupportedGbmFlags(uint32_t format) {
+     int gbm_flags = GBM_BO_USE_SCANOUT | GBM_BO_USE_TEXTURING;
+diff --git ui/ozone/platform/wayland/gpu/gbm_pixmap_wayland.cc ui/ozone/platform/wayland/gpu/gbm_pixmap_wayland.cc
+index b5071adf91a4f09b486814e0d8e8a03d414d6ccc..ca068f5e8d4d46f346152ad1f33f4d5dc1eb991e 100644
+--- ui/ozone/platform/wayland/gpu/gbm_pixmap_wayland.cc
++++ ui/ozone/platform/wayland/gpu/gbm_pixmap_wayland.cc
+@@ -9,6 +9,8 @@
+ #include <xf86drmMode.h>
+ 
+ #include <memory>
++#include <utility>
++#include <vector>
+ 
+ #include "base/containers/flat_set.h"
+ #include "base/files/platform_file.h"
+@@ -30,6 +32,29 @@
+ 
+ namespace ui {
+ 
++namespace {
++
++// `modifiers` without those whose buffers have a different number of memory
++// planes than `format` has planes. A modifier whose plane count GBM can't tell
++// is kept. If none is left, `modifiers` is returned unchanged.
++std::vector<uint64_t> KeepModifiersWithFormatPlaneCount(
++    GbmDevice* gbm_device,
++    uint32_t fourcc_format,
++    viz::SharedImageFormat format,
++    const std::vector<uint64_t>& modifiers) {
++  std::vector<uint64_t> kept;
++  for (uint64_t modifier : modifiers) {
++    const int planes =
++        gbm_device->GetFormatModifierPlaneCount(fourcc_format, modifier);
++    if (planes < 0 || planes == format.NumberOfPlanes()) {
++      kept.push_back(modifier);
++    }
++  }
++  return kept.empty() ? modifiers : kept;
++}
++
++}  // namespace
++
+ GbmPixmapWayland::GbmPixmapWayland(WaylandBufferManagerGpu* buffer_manager)
+     : buffer_manager_(buffer_manager),
+       buffer_id_(buffer_manager->AllocateBufferID()) {}
+@@ -76,8 +101,26 @@ bool GbmPixmapWayland::InitializeBuffer(
+         gbm_flags & GBM_BO_USE_FRONT_RENDERING) {
+       modifiers = {DRM_FORMAT_MOD_LINEAR};
+     }
++    // A buffer that isn't for a window is a GPU memory buffer, and its users
++    // (media::VideoFrame wrapping, CPU mapping, an embedder importing the
++    // exported handle) expect one memory plane per format plane. Compression
++    // modifiers such as AMD DCC and Intel CCS add metadata planes, so keep
++    // those for window buffers only.
++    if (widget == gfx::kNullAcceleratedWidget) {
++      modifiers = KeepModifiersWithFormatPlaneCount(gbm_device, fourcc_format,
++                                                    format, modifiers);
++    }
+     gbm_bo_ = gbm_device->CreateBufferWithModifiers(fourcc_format, size,
+                                                     gbm_flags, modifiers);
++    if (gbm_bo_ && widget == gfx::kNullAcceleratedWidget &&
++        gbm_bo_->GetNumPlanes() !=
++            static_cast<size_t>(format.NumberOfPlanes())) {
++      auto linear = gbm_device->CreateBufferWithModifiers(
++          fourcc_format, size, gbm_flags, {DRM_FORMAT_MOD_LINEAR});
++      if (linear) {
++        gbm_bo_ = std::move(linear);
++      }
++    }
+ 
+     // Wayland server can announce implicit modifier support by including
+     // `DRM_FORMAT_MOD_INVALID`. For some GPU drivers, certain format+modifier
