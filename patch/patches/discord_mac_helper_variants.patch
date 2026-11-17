@@ -1,0 +1,32 @@
+diff --git content/browser/child_process_host_impl.cc content/browser/child_process_host_impl.cc
+index 6bc72f99627939579f349638396c8a4a9a620e1d..2518d447da412912839d333a1140fddeedd8e578 100644
+--- content/browser/child_process_host_impl.cc
++++ content/browser/child_process_host_impl.cc
+@@ -62,6 +62,27 @@ base::FilePath ChildProcessHost::GetChildPath(int flags) {
+       base::CommandLine::ForCurrentProcess()->GetSwitchValuePath(
+           switches::kBrowserSubprocessPath);
+   if (!child_path.empty()) {
++#if BUILDFLAG(IS_MAC)
++    // An embedder that names its helper still launches renderers and the GPU
++    // process from the variants beside it, so each runs with only its own
++    // entitlements. Other process types keep the named helper.
++    if (base::apple::AmIBundled() &&
++        (flags == CHILD_RENDERER || flags == CHILD_GPU)) {
++      std::string_view child_suffix = flags == CHILD_RENDERER
++                                          ? kMacHelperSuffix_renderer
++                                          : kMacHelperSuffix_gpu;
++      std::string child_base_name =
++          base::StrCat({child_path.BaseName().value(), child_suffix});
++      child_path = child_path.DirName()
++                       .DirName()
++                       .DirName()
++                       .DirName()
++                       .Append(child_base_name + ".app")
++                       .Append("Contents")
++                       .Append("MacOS")
++                       .Append(child_base_name);
++    }
++#endif  // BUILDFLAG(IS_MAC)
+     return child_path;
+   }
+ 
