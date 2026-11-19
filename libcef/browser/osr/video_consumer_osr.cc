@@ -9,9 +9,37 @@
 #include "media/base/video_frame_metadata.h"
 #include "media/capture/mojom/video_capture_buffer.mojom.h"
 #include "media/capture/mojom/video_capture_types.mojom.h"
+#include "ui/gfx/color_space.h"
+#include "ui/gfx/display_color_spaces.h"
 #include "ui/gfx/skbitmap_operations.h"
 
 namespace {
+
+cef_paint_color_space_t PaintColorSpaceFrom(const gfx::ColorSpace& color_space) {
+  if (color_space == gfx::ColorSpace::CreateSRGB()) {
+    return CEF_PAINT_COLOR_SPACE_SRGB;
+  }
+  if (color_space == gfx::ColorSpace::CreateExtendedSRGB()) {
+    return CEF_PAINT_COLOR_SPACE_EXTENDED_SRGB;
+  }
+  if (color_space == gfx::ColorSpace::CreateSRGBLinear()) {
+    return CEF_PAINT_COLOR_SPACE_EXTENDED_SRGB_LINEAR;
+  }
+  return CEF_PAINT_COLOR_SPACE_OTHER;
+}
+
+cef_content_color_usage_t ContentColorUsageFrom(
+    std::optional<gfx::ContentColorUsage> usage) {
+  switch (usage.value_or(gfx::ContentColorUsage::kSRGB)) {
+    case gfx::ContentColorUsage::kSRGB:
+      return CEF_CONTENT_COLOR_USAGE_SRGB;
+    case gfx::ContentColorUsage::kWideColorGamut:
+      return CEF_CONTENT_COLOR_USAGE_WIDE_COLOR_GAMUT;
+    case gfx::ContentColorUsage::kHDR:
+      return CEF_CONTENT_COLOR_USAGE_HDR;
+  }
+  return CEF_CONTENT_COLOR_USAGE_SRGB;
+}
 
 // Helper to always call Done() at the end of OnFrameCaptured().
 class ScopedVideoFrameDone {
@@ -66,6 +94,16 @@ void CefVideoConsumerOSR::SetActive(bool active) {
 
 void CefVideoConsumerOSR::SetFrameRate(base::TimeDelta frame_rate) {
   video_capturer_->SetMinCapturePeriod(frame_rate);
+}
+
+void CefVideoConsumerOSR::SetHdr(bool hdr) {
+  // CPU frames are always BGRA: only shared textures carry half-float.
+  hdr = hdr && use_shared_texture_;
+  if (hdr_ == hdr) {
+    return;
+  }
+  hdr_ = hdr;
+  video_capturer_->SetAutoHdrFormat(hdr);
 }
 
 void CefVideoConsumerOSR::SizeChanged(const gfx::Size& size_in_pixels) {
@@ -129,14 +167,25 @@ void CefVideoConsumerOSR::OnFrameCaptured(
   if (use_shared_texture_) {
     CHECK(data->is_gpu_memory_buffer_handle() &&
           (info->pixel_format == media::PIXEL_FORMAT_ARGB ||
-           info->pixel_format == media::PIXEL_FORMAT_ABGR));
+           info->pixel_format == media::PIXEL_FORMAT_ABGR ||
+           info->pixel_format == media::PIXEL_FORMAT_RGBAF16));
 
     // The info->pixel_format will tell if the texture is RGBA or BGRA
     // On Linux, X11 lacks support for RGBA_8888 so it might be BGRA.
     // On Windows and macOS, it should always be RGBA.
-    auto pixel_format = info->pixel_format == media::PIXEL_FORMAT_ABGR
-                            ? CEF_COLOR_TYPE_RGBA_8888
-                            : CEF_COLOR_TYPE_BGRA_8888;
+    // Half-float frames come only while SetHdr(true) holds.
+    cef_color_type_t pixel_format;
+    switch (info->pixel_format) {
+      case media::PIXEL_FORMAT_ABGR:
+        pixel_format = CEF_COLOR_TYPE_RGBA_8888;
+        break;
+      case media::PIXEL_FORMAT_RGBAF16:
+        pixel_format = CEF_COLOR_TYPE_RGBA_F16;
+        break;
+      default:
+        pixel_format = CEF_COLOR_TYPE_BGRA_8888;
+        break;
+    }
 
     // Build extra common info.
     cef_accelerated_paint_info_common_t extra = {
@@ -172,6 +221,10 @@ void CefVideoConsumerOSR::OnFrameCaptured(
       auto size = info->metadata.source_size.value();
       extra.source_size = {size.width(), size.height()};
     }
+
+    extra.color_space = PaintColorSpaceFrom(info->color_space);
+    extra.content_color_usage =
+        ContentColorUsageFrom(info->metadata.content_color_usage);
 
 #if BUILDFLAG(IS_WIN)
     auto& gmb_handle = data->get_gpu_memory_buffer_handle();

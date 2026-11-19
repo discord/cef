@@ -1,0 +1,882 @@
+diff --git components/viz/host/client_frame_sink_video_capturer.cc components/viz/host/client_frame_sink_video_capturer.cc
+index f66801eebeb7edfcf58307de0304b6c3327c4fd9..04a2ac2ca43cf825d29ac4da28fa523fe9a37354 100644
+--- components/viz/host/client_frame_sink_video_capturer.cc
++++ components/viz/host/client_frame_sink_video_capturer.cc
+@@ -77,6 +77,13 @@ void ClientFrameSinkVideoCapturer::SetResolutionConstraints(
+                                              use_fixed_aspect_ratio);
+ }
+ 
++void ClientFrameSinkVideoCapturer::SetAutoHdrFormat(bool enabled) {
++  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
++
++  auto_hdr_format_ = enabled;
++  capturer_remote_->SetAutoHdrFormat(enabled);
++}
++
+ void ClientFrameSinkVideoCapturer::SetAutoThrottlingEnabled(bool enabled) {
+   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+ 
+@@ -219,6 +226,8 @@ void ClientFrameSinkVideoCapturer::EstablishConnection() {
+                      base::Unretained(this)));
+   if (format_)
+     capturer_remote_->SetFormat(*format_);
++  if (auto_hdr_format_)
++    capturer_remote_->SetAutoHdrFormat(*auto_hdr_format_);
+   if (min_capture_period_)
+     capturer_remote_->SetMinCapturePeriod(*min_capture_period_);
+   if (min_size_change_period_)
+diff --git components/viz/host/client_frame_sink_video_capturer.h components/viz/host/client_frame_sink_video_capturer.h
+index ec754c53309e97e3de3eee1e89792d606ad2f499..9064f7da98cc5785663c2863f9843765ff839637 100644
+--- components/viz/host/client_frame_sink_video_capturer.h
++++ components/viz/host/client_frame_sink_video_capturer.h
+@@ -82,6 +82,7 @@ class VIZ_HOST_EXPORT ClientFrameSinkVideoCapturer
+ 
+   // See FrameSinkVideoCapturer for documentation.
+   void SetFormat(media::VideoPixelFormat format);
++  void SetAutoHdrFormat(bool enabled);
+   void SetMinCapturePeriod(base::TimeDelta min_capture_period);
+   void SetMinSizeChangePeriod(base::TimeDelta min_period);
+   void SetResolutionConstraints(const gfx::Size& min_size,
+@@ -159,6 +160,7 @@ class VIZ_HOST_EXPORT ClientFrameSinkVideoCapturer
+   // saved so we can resend them if viz crashes and a new FrameSinkVideoCapturer
+   // has to be created.
+   std::optional<media::VideoPixelFormat> format_;
++  std::optional<bool> auto_hdr_format_;
+   std::optional<base::TimeDelta> min_capture_period_;
+   std::optional<base::TimeDelta> min_size_change_period_;
+   std::optional<ResolutionConstraints> resolution_constraints_;
+diff --git components/viz/service/frame_sinks/compositor_frame_sink_support.cc components/viz/service/frame_sinks/compositor_frame_sink_support.cc
+index 798d04318b0de157f88d568c9b4b8f87f4024656..4aacfbedb5535432068e53290be0a99b4c6c9e25 100644
+--- components/viz/service/frame_sinks/compositor_frame_sink_support.cc
++++ components/viz/service/frame_sinks/compositor_frame_sink_support.cc
+@@ -1467,6 +1467,33 @@ CompositorFrameSinkSupport::GetLastActivatedFrameMetadata() {
+   return &surface->GetActiveFrameMetadata();
+ }
+ 
++gfx::ContentColorUsage
++CompositorFrameSinkSupport::GetContentColorUsageWithEmbeddedSurfaces() {
++  gfx::ContentColorUsage usage = gfx::ContentColorUsage::kSRGB;
++  if (!last_activated_surface_id_.is_valid()) {
++    return usage;
++  }
++  std::vector<SurfaceId> pending = {last_activated_surface_id_};
++  base::flat_set<SurfaceId> seen;
++  while (!pending.empty() && usage != gfx::ContentColorUsage::kHDR) {
++    const SurfaceId id = pending.back();
++    pending.pop_back();
++    if (!seen.insert(id).second) {
++      continue;
++    }
++    Surface* surface = surface_manager_->GetSurfaceForId(id);
++    if (!surface || !surface->HasActiveFrame()) {
++      continue;
++    }
++    usage = std::max(usage,
++                     surface->GetActiveFrameMetadata().content_color_usage);
++    for (const SurfaceId& child : surface->active_referenced_surfaces()) {
++      pending.push_back(child);
++    }
++  }
++  return usage;
++}
++
+ HitTestAggregator* CompositorFrameSinkSupport::GetHitTestAggregator() {
+   DCHECK(is_root_);
+   return hit_test_aggregator_.get();
+diff --git components/viz/service/frame_sinks/compositor_frame_sink_support.h components/viz/service/frame_sinks/compositor_frame_sink_support.h
+index 78659653c9b8d0c1dbcaa93dfd8c42fd74744a5e..17c3c4cc9f115d1e6566e0511e6918ccf282045c 100644
+--- components/viz/service/frame_sinks/compositor_frame_sink_support.h
++++ components/viz/service/frame_sinks/compositor_frame_sink_support.h
+@@ -259,6 +259,7 @@ class VIZ_SERVICE_EXPORT CompositorFrameSinkSupport
+   void RequestCopyOfOutput(std::unique_ptr<PendingCopyOutputRequest>
+                                pending_copy_output_request) override;
+   const CompositorFrameMetadata* GetLastActivatedFrameMetadata() override;
++  gfx::ContentColorUsage GetContentColorUsageWithEmbeddedSurfaces() override;
+ 
+   HitTestAggregator* GetHitTestAggregator();
+ 
+diff --git components/viz/service/frame_sinks/compositor_frame_sink_support_unittest.cc components/viz/service/frame_sinks/compositor_frame_sink_support_unittest.cc
+index 9b3e85bcf6bb446f32104c41c62fa3964a8c2e02..7fd4f2c776c457b83deedcfeb8a9d4e722d1ed24 100644
+--- components/viz/service/frame_sinks/compositor_frame_sink_support_unittest.cc
++++ components/viz/service/frame_sinks/compositor_frame_sink_support_unittest.cc
+@@ -762,6 +762,51 @@ TEST_P(AckOnSurfaceActivationWhenInteractiveTest, AddDuringEviction) {
+   EXPECT_EQ(1, num_pending_frames(support.get()));
+ }
+ 
++// A capture of the frame sink holds its embedded surfaces too, so their
++// content colour usage counts with the frame's own.
++TEST_P(CompositorFrameSinkSupportTest,
++       ContentColorUsageWithEmbeddedSurfacesCoversChildren) {
++  EXPECT_EQ(gfx::ContentColorUsage::kSRGB,
++            support_->GetContentColorUsageWithEmbeddedSurfaces());
++
++  manager_->RegisterFrameSinkId(kAnotherArbitraryFrameSinkId,
++                                /*report_activation=*/true);
++  MockCompositorFrameSinkClient child_client;
++  auto child = std::make_unique<CompositorFrameSinkSupport>(
++      &child_client, manager_.get(), kAnotherArbitraryFrameSinkId,
++      /*is_root=*/false);
++  const LocalSurfaceId child_local_surface_id(3, kAnotherArbitraryToken);
++  const SurfaceId child_surface_id(kAnotherArbitraryFrameSinkId,
++                                   child_local_surface_id);
++  CompositorFrame child_frame = MakeDefaultCompositorFrame();
++  child_frame.metadata.content_color_usage = gfx::ContentColorUsage::kHDR;
++  child->SubmitCompositorFrame(child_local_surface_id, std::move(child_frame));
++
++  // The frame's own layers are SDR; the surface it embeds is HDR.
++  support_->SubmitCompositorFrame(
++      local_surface_id_,
++      CompositorFrameBuilder()
++          .AddDefaultRenderPass()
++          .SetReferencedSurfaces({SurfaceRange(child_surface_id)})
++          .Build());
++  EXPECT_EQ(gfx::ContentColorUsage::kSRGB,
++            support_->GetLastActivatedFrameMetadata()->content_color_usage);
++  EXPECT_EQ(gfx::ContentColorUsage::kHDR,
++            support_->GetContentColorUsageWithEmbeddedSurfaces());
++
++  // Once the frame stops embedding it, only the frame's own usage counts.
++  CompositorFrame wide_frame = MakeDefaultCompositorFrame();
++  wide_frame.metadata.content_color_usage =
++      gfx::ContentColorUsage::kWideColorGamut;
++  support_->SubmitCompositorFrame(local_surface_id_, std::move(wide_frame));
++  EXPECT_EQ(gfx::ContentColorUsage::kWideColorGamut,
++            support_->GetContentColorUsageWithEmbeddedSurfaces());
++
++  child->EvictSurface(child_local_surface_id);
++  ExpireAllTemporaryReferences();
++  manager_->InvalidateFrameSinkId(kAnotherArbitraryFrameSinkId, {});
++}
++
+ // Verifies that only monotonically increasing LocalSurfaceIds are accepted.
+ TEST_P(CompositorFrameSinkSupportTest, MonotonicallyIncreasingLocalSurfaceIds) {
+   manager_->RegisterFrameSinkId(kAnotherArbitraryFrameSinkId,
+diff --git components/viz/service/frame_sinks/video_capture/capturable_frame_sink.h components/viz/service/frame_sinks/video_capture/capturable_frame_sink.h
+index 35600695b096cff43f7674380bc51305c239a2de..6686867c86554d8c9666298f92463e8a5baff436 100644
+--- components/viz/service/frame_sinks/video_capture/capturable_frame_sink.h
++++ components/viz/service/frame_sinks/video_capture/capturable_frame_sink.h
+@@ -12,6 +12,7 @@
+ #include "components/viz/common/surfaces/region_capture_bounds.h"
+ #include "components/viz/common/surfaces/video_capture_target.h"
+ #include "components/viz/service/surfaces/pending_copy_output_request.h"
++#include "ui/gfx/display_color_spaces.h"
+ #include "ui/gfx/geometry/size.h"
+ #include "ui/gfx/geometry/transform.h"
+ 
+@@ -102,6 +103,12 @@ class CapturableFrameSink {
+   // Returns the CompositorFrameMetadata of the last activated CompositorFrame.
+   // Return null if no CompositorFrame has activated yet.
+   virtual const CompositorFrameMetadata* GetLastActivatedFrameMetadata() = 0;
++
++  // Returns the widest content colour usage of the last activated
++  // CompositorFrame and of every surface it embeds, directly or not (video,
++  // out-of-process iframes): what a copy of the frame sink's output can hold.
++  // A frame's own `content_color_usage` covers only its own layers.
++  virtual gfx::ContentColorUsage GetContentColorUsageWithEmbeddedSurfaces() = 0;
+ };
+ 
+ }  // namespace viz
+diff --git components/viz/service/frame_sinks/video_capture/frame_sink_video_capturer_impl.cc components/viz/service/frame_sinks/video_capture/frame_sink_video_capturer_impl.cc
+index 2678cd721b9c725df0ef08cbee593ae4a14359af..22784c8f56209825aa2b5ae817ac1137c8efbb53 100644
+--- components/viz/service/frame_sinks/video_capture/frame_sink_video_capturer_impl.cc
++++ components/viz/service/frame_sinks/video_capture/frame_sink_video_capturer_impl.cc
+@@ -224,6 +224,7 @@ FrameSinkVideoCapturerImpl::FrameSinkVideoCapturerImpl(
+   }
+   // Instantiate a default base::OneShotTimer instance.
+   refresh_frame_retry_timer_.emplace();
++  hdr_hold_timer_.emplace();
+ 
+   if (receiver.is_valid()) {
+     receiver_.Bind(std::move(receiver));
+@@ -322,11 +323,34 @@ void FrameSinkVideoCapturerImpl::SetFormat(media::VideoPixelFormat format) {
+       frame_pool_ = GetVideoFramePoolForFormat(
+           pixel_format_, kFramePoolCapacity, buffer_format_preference_,
+           gmb_video_frame_pool_context_provider_);
++      hdr_frame_pool_.reset();
+       RefreshEntireSourceNow();
+     }
+   }
+ }
+ 
++void FrameSinkVideoCapturerImpl::SetAutoHdrFormat(bool enabled) {
++  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
++  if (auto_hdr_format_ == enabled) {
++    return;
++  }
++  TRACE_EVENT_INSTANT("gpu.capture", "SetAutoHdrFormat", "enabled", enabled);
++  const media::VideoPixelFormat format_before = NextCaptureFormat();
++  auto_hdr_format_ = enabled;
++  content_color_usage_ = gfx::ContentColorUsage::kSRGB;
++  hdr_hold_until_ = base::TimeTicks();
++  hdr_hold_timer_->Stop();
++  if (!enabled) {
++    hdr_frame_pool_.reset();
++  }
++  // Turning it on looks for HDR content in a fresh capture; turning it off
++  // ends half-float frames now, without the hold.
++  if (video_capture_started_ &&
++      (enabled || format_before != NextCaptureFormat())) {
++    RefreshEntireSourceNow();
++  }
++}
++
+ void FrameSinkVideoCapturerImpl::SetMinCapturePeriod(
+     base::TimeDelta min_capture_period) {
+   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+@@ -455,6 +479,8 @@ void FrameSinkVideoCapturerImpl::Start(
+   frame_pool_ = GetVideoFramePoolForFormat(
+       pixel_format_, kFramePoolCapacity, buffer_format_preference_,
+       gmb_video_frame_pool_context_provider_);
++  hdr_frame_pool_.reset();
++  hdr_capture_failed_ = false;
+ 
+   TRACE_EVENT_BEGIN("gpu.capture", "FrameSinkVideoCapturerImpl::Start",
+                     perfetto::Track::FromPointer(this), "pixel_format_",
+@@ -467,10 +493,16 @@ void FrameSinkVideoCapturerImpl::Start(
+         buffer_format_preference_ ==
+             mojom::BufferFormatPreference::kPreferMappableSharedImage);
+ 
+-  // Only support RGBAF16 with kPreferMappableSharedImage
++  // Only support RGBAF16 with shared images: mappable ones, or on Linux ones
++  // with a native handle.
+   CHECK(pixel_format_ != media::PIXEL_FORMAT_RGBAF16 ||
+         buffer_format_preference_ ==
+-            mojom::BufferFormatPreference::kPreferMappableSharedImage);
++            mojom::BufferFormatPreference::kPreferMappableSharedImage
++#if BUILDFLAG(IS_LINUX)
++        || buffer_format_preference_ ==
++               mojom::BufferFormatPreference::kPreferSharedImageWithNativeHandle
++#endif
++  );
+ 
+   // If we are using ARGB format with mappable SI, we must have the pool context
+   CHECK((pixel_format_ != media::PIXEL_FORMAT_ARGB &&
+@@ -506,6 +538,7 @@ void FrameSinkVideoCapturerImpl::Stop() {
+   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+ 
+   refresh_frame_retry_timer_->Stop();
++  hdr_hold_timer_->Stop();
+ 
+   // Clear any marked frame.
+   MarkFrame(nullptr);
+@@ -905,7 +938,10 @@ void FrameSinkVideoCapturerImpl::MaybeCaptureFrame(
+   CHECK(!source_size.IsEmpty());
+   CHECK_EQ(region_properties->render_pass_subrect.size(), source_size);
+ 
+-  const bool can_resurrect_content = CanResurrectFrame(capture_size);
++  UpdateContentColorUsage();
++  media::VideoPixelFormat capture_format = NextCaptureFormat();
++  const bool can_resurrect_content =
++      CanResurrectFrame(capture_size, capture_format);
+   scoped_refptr<VideoFrame> frame;
+   if (can_resurrect_content) {
+     TRACE_EVENT_INSTANT("gpu.capture", "UsingResurrectedFrame");
+@@ -916,7 +952,19 @@ void FrameSinkVideoCapturerImpl::MaybeCaptureFrame(
+                         region_properties->root_render_pass_size.ToString(),
+                         "render_pass_subrect",
+                         region_properties->render_pass_subrect.ToString());
+-    frame = frame_pool_->ReserveVideoFrame(pixel_format_, capture_size);
++    frame = PoolForFormat(capture_format)
++                ->ReserveVideoFrame(capture_format, capture_size);
++    if (!frame && capture_format != pixel_format_ &&
++        hdr_frame_pool_->GetNumberOfReservedFrames() < kFramePoolCapacity) {
++      // The pool had room but couldn't allocate a half-float buffer, so this
++      // GPU can't capture HDR: stay with `pixel_format_`.
++      LOG(WARNING) << "Half-float capture buffers are unavailable; capturing "
++                   << media::VideoPixelFormatToString(pixel_format_);
++      hdr_capture_failed_ = true;
++      hdr_frame_pool_.reset();
++      capture_format = pixel_format_;
++      frame = frame_pool_->ReserveVideoFrame(capture_format, capture_size);
++    }
+   }
+ 
+   UMA_HISTOGRAM_BOOLEAN("Viz.FrameSinkVideoCapturer.FrameResurrected",
+@@ -985,6 +1033,9 @@ void FrameSinkVideoCapturerImpl::MaybeCaptureFrame(
+         *frame_metadata.top_controls_visible_height;
+   }
+   metadata.top_controls_visible_height = last_top_controls_visible_height_;
++  if (auto_hdr_format_) {
++    metadata.content_color_usage = content_color_usage_;
++  }
+ 
+   // Record that the frame has been reserved for capture.
+   TRACE_EVENT_BEGIN("gpu.capture", "FrameInUse", FrameInUseTrack(metadata),
+@@ -1193,7 +1244,7 @@ void FrameSinkVideoCapturerImpl::MaybeCaptureFrame(
+     VideoCaptureOverlay::CapturedFrameProperties frame_properties =
+         VideoCaptureOverlay::CapturedFrameProperties{
+             frame_capture.region_properties, frame_capture.content_rect,
+-            pixel_format_};
++            frame_capture.frame->format()};
+ 
+     for (const VideoCaptureOverlay* overlay : GetOverlaysInOrder()) {
+       std::optional<VideoCaptureOverlay::BlendInformation> blend_information =
+@@ -1213,7 +1264,7 @@ void FrameSinkVideoCapturerImpl::MaybeCaptureFrame(
+ 
+   // Request a copy of the next frame from the frame sink.
+   auto request = std::make_unique<CopyOutputRequest>(
+-      VideoPixelFormatToCopyOutputRequestFormat(pixel_format_),
++      VideoPixelFormatToCopyOutputRequestFormat(capture_format),
+       should_capture_texture_results
+           ? CopyOutputRequest::ResultDestination::kSharedImage
+           : CopyOutputRequest::ResultDestination::kSystemMemory,
+@@ -1245,7 +1296,7 @@ void FrameSinkVideoCapturerImpl::MaybeCaptureFrame(
+   dirty_rect_ = gfx::Rect();
+ 
+   if (log_to_webrtc_) {
+-    const std::string format = media::VideoPixelFormatToString(pixel_format_);
++    const std::string format = media::VideoPixelFormatToString(capture_format);
+     // NV12 is currently supported only via MappableSI, everything else is
+     // returned as a bitmap:
+     const bool is_bitmap =
+@@ -1573,7 +1624,15 @@ void FrameSinkVideoCapturerImpl::MaybeDeliverFrame(FrameCapture frame_capture) {
+ 
+   // Clone a handle to the shared memory backing the populated video frame, to
+   // send to the consumer.
+-  auto handle = frame_pool_->CloneHandleForDelivery(*frame);
++  VideoFramePool* pool = frame->format() == pixel_format_
++                            ? frame_pool_.get()
++                            : hdr_frame_pool_.get();
++  // A half-float frame copied before SetAutoHdrFormat(false) outlives its
++  // pool; its shared image still hands out its own handle.
++  auto handle =
++      pool ? pool->CloneHandleForDelivery(*frame)
++           : media::mojom::VideoBufferHandle::NewGpuMemoryBufferHandle(
++                 frame->GetGpuMemoryBufferHandle());
+   CHECK(handle);
+   CHECK(!handle->is_read_only_shmem_region() ||
+         handle->get_read_only_shmem_region().IsValid());
+@@ -1660,7 +1719,8 @@ bool FrameSinkVideoCapturerImpl::ShouldMark(const media::VideoFrame& frame,
+   return !marked_frame_ || content_version > content_version_in_marked_frame_ ||
+          frame.metadata().capture_version >
+              marked_frame_->metadata().capture_version ||
+-         frame.coded_size() != marked_frame_->coded_size();
++         frame.coded_size() != marked_frame_->coded_size() ||
++         frame.format() != marked_frame_->format();
+ }
+ 
+ void FrameSinkVideoCapturerImpl::MarkFrame(
+@@ -1671,12 +1731,65 @@ void FrameSinkVideoCapturerImpl::MarkFrame(
+ }
+ 
+ bool FrameSinkVideoCapturerImpl::CanResurrectFrame(
+-    const gfx::Size& size) const {
++    const gfx::Size& size,
++    media::VideoPixelFormat format) const {
+   return content_version_ == content_version_in_marked_frame_ &&
+          marked_frame_ && marked_frame_->coded_size() == size &&
++         marked_frame_->format() == format &&
+          marked_frame_->metadata().capture_version == capture_version();
+ }
+ 
++void FrameSinkVideoCapturerImpl::UpdateContentColorUsage() {
++  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
++  if (!auto_hdr_format_ || !resolved_target_) {
++    return;
++  }
++  const gfx::ContentColorUsage usage =
++      resolved_target_->GetContentColorUsageWithEmbeddedSurfaces();
++  if (content_color_usage_ == gfx::ContentColorUsage::kHDR &&
++      usage != gfx::ContentColorUsage::kHDR) {
++    hdr_hold_until_ = clock_->NowTicks() + kHdrHoldTime;
++    hdr_hold_timer_->Start(
++        FROM_HERE, kHdrHoldTime,
++        base::BindOnce(&FrameSinkVideoCapturerImpl::RefreshEntireSourceNow,
++                       base::Unretained(this)));
++  } else if (usage == gfx::ContentColorUsage::kHDR) {
++    hdr_hold_timer_->Stop();
++  }
++  content_color_usage_ = usage;
++}
++
++media::VideoPixelFormat FrameSinkVideoCapturerImpl::NextCaptureFormat() const {
++  // Half-float frames come only from shared images.
++  if (!auto_hdr_format_ || hdr_capture_failed_ ||
++      pixel_format_ != media::PIXEL_FORMAT_ARGB ||
++      buffer_format_preference_ == mojom::BufferFormatPreference::kDefault) {
++    return pixel_format_;
++  }
++  if (content_color_usage_ == gfx::ContentColorUsage::kHDR ||
++      clock_->NowTicks() < hdr_hold_until_) {
++    return media::PIXEL_FORMAT_RGBAF16;
++  }
++  return pixel_format_;
++}
++
++VideoFramePool* FrameSinkVideoCapturerImpl::PoolForFormat(
++    media::VideoPixelFormat format) {
++  if (format != media::PIXEL_FORMAT_RGBAF16 ||
++      pixel_format_ == media::PIXEL_FORMAT_RGBAF16) {
++    return frame_pool_.get();
++  }
++  if (!hdr_frame_pool_) {
++    // The compositor's HDR output space, so half-float frames are encoded as
++    // the ARGB ones they replace, with values above 1.0 brighter than SDR
++    // white.
++    hdr_frame_pool_ = std::make_unique<MappableSharedImageVideoFramePool>(
++        kFramePoolCapacity, format, gfx::ColorSpace::CreateExtendedSRGB(),
++        gmb_video_frame_pool_context_provider_, buffer_format_preference_);
++  }
++  return hdr_frame_pool_.get();
++}
++
+ void FrameSinkVideoCapturerImpl::NotifyFrameReleased(
+     scoped_refptr<media::VideoFrame> frame) {
+   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+@@ -1708,6 +1821,9 @@ void FrameSinkVideoCapturerImpl::MaybeInformConsumerOfEmptyRegion() {
+ void FrameSinkVideoCapturerImpl::InvalidateBuffers() {
+   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+   frame_pool_->InvalidateBuffers();
++  if (hdr_frame_pool_) {
++    hdr_frame_pool_->InvalidateBuffers();
++  }
+ }
+ 
+ }  // namespace viz
+diff --git components/viz/service/frame_sinks/video_capture/frame_sink_video_capturer_impl.h components/viz/service/frame_sinks/video_capture/frame_sink_video_capturer_impl.h
+index 77f9bb07b313246bf09def25be950058da22ab92..9cd5ec6c20c11d320545d99fc7a900b2b91dcb39 100644
+--- components/viz/service/frame_sinks/video_capture/frame_sink_video_capturer_impl.h
++++ components/viz/service/frame_sinks/video_capture/frame_sink_video_capturer_impl.h
+@@ -39,6 +39,7 @@
+ #include "mojo/public/cpp/bindings/receiver.h"
+ #include "mojo/public/cpp/bindings/remote.h"
+ #include "services/viz/privileged/mojom/compositing/frame_sink_video_capture.mojom.h"
++#include "ui/gfx/display_color_spaces.h"
+ #include "ui/gfx/geometry/rect.h"
+ #include "ui/gfx/geometry/vector2d_f.h"
+ 
+@@ -115,6 +116,7 @@ class VIZ_SERVICE_EXPORT FrameSinkVideoCapturerImpl final
+ 
+   // mojom::FrameSinkVideoCapturer implementation:
+   void SetFormat(media::VideoPixelFormat format) final;
++  void SetAutoHdrFormat(bool enabled) final;
+   void SetMinCapturePeriod(base::TimeDelta min_capture_period) final;
+   void SetMinSizeChangePeriod(base::TimeDelta min_period) final;
+   void SetResolutionConstraints(const gfx::Size& min_size,
+@@ -175,6 +177,10 @@ class VIZ_SERVICE_EXPORT FrameSinkVideoCapturerImpl final
+   static constexpr int kDesignLimitMaxFrames = 10;
+   static constexpr int kFramePoolCapacity = kDesignLimitMaxFrames + 1;
+ 
++  // How long frames stay half-float after the content stops using HDR, so a
++  // page that flickers in and out of HDR doesn't switch format every frame.
++  static constexpr base::TimeDelta kHdrHoldTime = base::Seconds(1);
++
+   // A safe, sustainable maximum number of frames in-flight. In other words,
+   // exceeding 60% of the design limit is considered "red line" operation.
+   static constexpr float kTargetPipelineUtilization = 0.6f;
+@@ -386,8 +392,22 @@ class VIZ_SERVICE_EXPORT FrameSinkVideoCapturerImpl final
+                  int64_t content_version = -1);
+ 
+   // Returns true if currently marked frame can be resurrected. `size` specifies
+-  // the desired size of the frame
+-  bool CanResurrectFrame(const gfx::Size& size) const;
++  // the desired size of the frame, `format` its pixel format.
++  bool CanResurrectFrame(const gfx::Size& size,
++                         media::VideoPixelFormat format) const;
++
++  // With SetAutoHdrFormat(true), re-reads the content colour usage of the
++  // resolved target and everything embedded in it, and starts the hold when
++  // HDR content goes away.
++  void UpdateContentColorUsage();
++
++  // The pixel format of the next captured frame: RGBAF16 in place of ARGB
++  // while the content uses HDR or the hold lasts, else `pixel_format_`.
++  media::VideoPixelFormat NextCaptureFormat() const;
++
++  // The pool that holds frames of `format`: `hdr_frame_pool_` for half-float
++  // frames captured in place of ARGB ones, else `frame_pool_`.
++  VideoFramePool* PoolForFormat(media::VideoPixelFormat format);
+ 
+   scoped_refptr<media::VideoFrame> ResurrectFrame() const {
+     return marked_frame_;
+@@ -495,6 +515,19 @@ class VIZ_SERVICE_EXPORT FrameSinkVideoCapturerImpl final
+   // frames in-flight at any one time.
+   std::unique_ptr<VideoFramePool> frame_pool_;
+ 
++  // SetAutoHdrFormat(): with an ARGB `pixel_format_`, frames whose content
++  // uses HDR are captured in RGBAF16 from `hdr_frame_pool_`, created on first
++  // use with the same buffer format preference.
++  bool auto_hdr_format_ = false;
++  // Half-float frames couldn't be allocated: ARGB from then on.
++  bool hdr_capture_failed_ = false;
++  gfx::ContentColorUsage content_color_usage_ = gfx::ContentColorUsage::kSRGB;
++  base::TimeTicks hdr_hold_until_;
++  std::unique_ptr<VideoFramePool> hdr_frame_pool_;
++  // Refreshes the frame when the hold ends, so a still page goes back to ARGB.
++  // Note: This is always set, but the instance is overridden for unit testing.
++  std::optional<base::OneShotTimer> hdr_hold_timer_;
++
+   // Increased every time the source content changes or a forced refresh is
+   // requested.
+   int64_t content_version_ = 0;
+diff --git components/viz/service/frame_sinks/video_capture/frame_sink_video_capturer_impl_unittest.cc components/viz/service/frame_sinks/video_capture/frame_sink_video_capturer_impl_unittest.cc
+index 58d56a9311c495499152998c74b9f8455036466d..a3ebdad5f385c1a70b55e51105bbb435082b7274 100644
+--- components/viz/service/frame_sinks/video_capture/frame_sink_video_capturer_impl_unittest.cc
++++ components/viz/service/frame_sinks/video_capture/frame_sink_video_capturer_impl_unittest.cc
+@@ -532,6 +532,14 @@ class FakeCapturableFrameSink : public CapturableFrameSink {
+     return &metadata_;
+   }
+ 
++  gfx::ContentColorUsage GetContentColorUsageWithEmbeddedSurfaces() override {
++    return content_color_usage_;
++  }
++
++  void set_content_color_usage(gfx::ContentColorUsage usage) {
++    content_color_usage_ = usage;
++  }
++
+   const gfx::Size& source_size() const { return size_set_.source_size; }
+ 
+   const RegionCaptureCropId& current_crop_id() const {
+@@ -602,6 +610,7 @@ class FakeCapturableFrameSink : public CapturableFrameSink {
+   FrameSinkId frame_sink_id_ = kVideoCaptureTarget.frame_sink_id;
+   // YUV {0xde, 0xad, 0xbf};
+   SkColor color_ = SkColorSetARGB(255, 255, 161, 255);
++  gfx::ContentColorUsage content_color_usage_ = gfx::ContentColorUsage::kSRGB;
+   SizeSet size_set_;
+   CompositorFrameMetadata metadata_;
+   scoped_refptr<base::TestMockTimeTaskRunner> task_runner_;
+@@ -877,6 +886,8 @@ class FrameSinkVideoCapturerTest
+     capturer_->refresh_frame_retry_timer_.emplace(
+         task_runner_->GetMockTickClock());
+     capturer_->refresh_frame_retry_timer_->SetTaskRunner(task_runner_);
++    capturer_->hdr_hold_timer_.emplace(task_runner_->GetMockTickClock());
++    capturer_->hdr_hold_timer_->SetTaskRunner(task_runner_);
+ 
+     // Before setting the format, ensure the defaults are in-place. Then, for
+     // these tests, set a specific format and color space.
+@@ -1636,6 +1647,154 @@ TEST_P(FrameSinkVideoCapturerTest, RefreshRecoversAfterCaptureVersionChange) {
+   StopCapture();
+ }
+ 
++// With SetAutoHdrFormat(true), frames are half-float while the content uses
++// HDR and for kHdrHoldTime after, then ARGB again without new damage.
++TEST_P(FrameSinkVideoCapturerTest, AutoHdrFormatFollowsContentWithHold) {
++  if (pixel_format_ != media::PIXEL_FORMAT_ARGB ||
++      buffer_format_preference_ == mojom::BufferFormatPreference::kDefault) {
++    GTEST_SKIP() << "Half-float frames replace ARGB ones in shared images only";
++  }
++  EXPECT_CALL(frame_sink_manager_, FindCapturableFrameSink(kVideoCaptureTarget))
++      .WillRepeatedly(Return(&frame_sink_));
++  capturer_->ChangeTarget(kVideoCaptureTarget,
++                          /*sub_capture_target_version=*/0);
++  capturer_->SetAutoHdrFormat(true);
++  NiceMock<MockConsumer> consumer;
++  StartCapture(&consumer);
++
++  // SDR content: ARGB, with its usage.
++  ASSERT_EQ(1, frame_sink_.num_copy_results());
++  frame_sink_.SendCopyOutputResult(0);
++  ASSERT_EQ(1, consumer.num_frames_received());
++  scoped_refptr<VideoFrame> frame = consumer.TakeFrame(0);
++  EXPECT_EQ(media::PIXEL_FORMAT_ARGB, frame->format());
++  EXPECT_EQ(gfx::ContentColorUsage::kSRGB,
++            frame->metadata().content_color_usage);
++  consumer.SendDoneNotification(0);
++
++  // An embedded surface starts showing HDR content.
++  frame_sink_.set_content_color_usage(gfx::ContentColorUsage::kHDR);
++  AdvanceClockToNextVsync();
++  NotifyFrameDamaged(gfx::Rect(size_set().source_size));
++  ASSERT_EQ(2, frame_sink_.num_copy_results());
++  frame_sink_.SendCopyOutputResult(1);
++  ASSERT_EQ(2, consumer.num_frames_received());
++  frame = consumer.TakeFrame(1);
++  EXPECT_EQ(media::PIXEL_FORMAT_RGBAF16, frame->format());
++  EXPECT_EQ(gfx::ColorSpace::CreateExtendedSRGB(), frame->ColorSpace());
++  EXPECT_EQ(gfx::ContentColorUsage::kHDR, frame->metadata().content_color_usage);
++  consumer.SendDoneNotification(1);
++
++  // The HDR content goes away: still half-float during the hold.
++  frame_sink_.set_content_color_usage(gfx::ContentColorUsage::kSRGB);
++  AdvanceClockToNextVsync();
++  NotifyFrameDamaged(gfx::Rect(size_set().source_size));
++  ASSERT_EQ(3, frame_sink_.num_copy_results());
++  frame_sink_.SendCopyOutputResult(2);
++  ASSERT_EQ(3, consumer.num_frames_received());
++  frame = consumer.TakeFrame(2);
++  EXPECT_EQ(media::PIXEL_FORMAT_RGBAF16, frame->format());
++  EXPECT_EQ(gfx::ContentColorUsage::kSRGB,
++            frame->metadata().content_color_usage);
++  consumer.SendDoneNotification(2);
++
++  // The hold ends with no damage: a refresh brings ARGB back, not a
++  // resurrected half-float frame.
++  task_runner_->FastForwardBy(FrameSinkVideoCapturerImpl::kHdrHoldTime);
++  PropagateMojoTasks();
++  ASSERT_EQ(4, frame_sink_.num_copy_results());
++  frame_sink_.SendCopyOutputResult(3);
++  ASSERT_EQ(4, consumer.num_frames_received());
++  EXPECT_EQ(media::PIXEL_FORMAT_ARGB, consumer.TakeFrame(3)->format());
++  consumer.SendDoneNotification(3);
++
++  StopCapture();
++}
++
++// Turning SetAutoHdrFormat() off ends half-float frames at once, without the
++// hold, and frames stop carrying a usage.
++TEST_P(FrameSinkVideoCapturerTest, AutoHdrFormatOffEndsHalfFloatAtOnce) {
++  if (pixel_format_ != media::PIXEL_FORMAT_ARGB ||
++      buffer_format_preference_ == mojom::BufferFormatPreference::kDefault) {
++    GTEST_SKIP() << "Half-float frames replace ARGB ones in shared images only";
++  }
++  EXPECT_CALL(frame_sink_manager_, FindCapturableFrameSink(kVideoCaptureTarget))
++      .WillRepeatedly(Return(&frame_sink_));
++  capturer_->ChangeTarget(kVideoCaptureTarget,
++                          /*sub_capture_target_version=*/0);
++  frame_sink_.set_content_color_usage(gfx::ContentColorUsage::kHDR);
++  capturer_->SetAutoHdrFormat(true);
++  NiceMock<MockConsumer> consumer;
++  StartCapture(&consumer);
++
++  ASSERT_EQ(1, frame_sink_.num_copy_results());
++  frame_sink_.SendCopyOutputResult(0);
++  ASSERT_EQ(1, consumer.num_frames_received());
++  EXPECT_EQ(media::PIXEL_FORMAT_RGBAF16, consumer.TakeFrame(0)->format());
++  consumer.SendDoneNotification(0);
++
++  AdvanceClockToNextVsync();
++  capturer_->SetAutoHdrFormat(false);
++  PropagateMojoTasks();
++  ASSERT_EQ(2, frame_sink_.num_copy_results());
++  frame_sink_.SendCopyOutputResult(1);
++  ASSERT_EQ(2, consumer.num_frames_received());
++  scoped_refptr<VideoFrame> frame = consumer.TakeFrame(1);
++  EXPECT_EQ(media::PIXEL_FORMAT_ARGB, frame->format());
++  EXPECT_FALSE(frame->metadata().content_color_usage.has_value());
++  consumer.SendDoneNotification(1);
++
++  StopCapture();
++}
++
++// Frames in shared memory stay ARGB under SetAutoHdrFormat(true): half-float
++// frames come only from shared images.
++TEST_P(FrameSinkVideoCapturerTest, AutoHdrFormatKeepsSharedMemoryFramesArgb) {
++  if (pixel_format_ != media::PIXEL_FORMAT_ARGB ||
++      buffer_format_preference_ != mojom::BufferFormatPreference::kDefault) {
++    GTEST_SKIP() << "Only ARGB frames in shared memory";
++  }
++  EXPECT_CALL(frame_sink_manager_, FindCapturableFrameSink(kVideoCaptureTarget))
++      .WillRepeatedly(Return(&frame_sink_));
++  capturer_->ChangeTarget(kVideoCaptureTarget,
++                          /*sub_capture_target_version=*/0);
++  frame_sink_.set_content_color_usage(gfx::ContentColorUsage::kHDR);
++  capturer_->SetAutoHdrFormat(true);
++  NiceMock<MockConsumer> consumer;
++  StartCapture(&consumer);
++
++  ASSERT_EQ(1, frame_sink_.num_copy_results());
++  frame_sink_.SendCopyOutputResult(0);
++  ASSERT_EQ(1, consumer.num_frames_received());
++  scoped_refptr<VideoFrame> frame = consumer.TakeFrame(0);
++  EXPECT_EQ(media::PIXEL_FORMAT_ARGB, frame->format());
++  EXPECT_EQ(gfx::ContentColorUsage::kHDR, frame->metadata().content_color_usage);
++  consumer.SendDoneNotification(0);
++
++  StopCapture();
++}
++
++// Without SetAutoHdrFormat(), HDR content changes nothing.
++TEST_P(FrameSinkVideoCapturerTest, HdrContentKeepsFormatWithoutAutoHdr) {
++  EXPECT_CALL(frame_sink_manager_, FindCapturableFrameSink(kVideoCaptureTarget))
++      .WillRepeatedly(Return(&frame_sink_));
++  capturer_->ChangeTarget(kVideoCaptureTarget,
++                          /*sub_capture_target_version=*/0);
++  frame_sink_.set_content_color_usage(gfx::ContentColorUsage::kHDR);
++  NiceMock<MockConsumer> consumer;
++  StartCapture(&consumer);
++
++  ASSERT_EQ(1, frame_sink_.num_copy_results());
++  frame_sink_.SendCopyOutputResult(0);
++  ASSERT_EQ(1, consumer.num_frames_received());
++  scoped_refptr<VideoFrame> frame = consumer.TakeFrame(0);
++  EXPECT_EQ(pixel_format_, frame->format());
++  EXPECT_FALSE(frame->metadata().content_color_usage.has_value());
++  consumer.SendDoneNotification(0);
++
++  StopCapture();
++}
++
+ // Tests that refresh demands result in a frame being delivered to
+ // the consumer in a timely fashion.
+ TEST_P(FrameSinkVideoCapturerTest, RefreshDemandsAreProperlyHandled) {
+diff --git content/browser/devtools/devtools_video_consumer_unittest.cc content/browser/devtools/devtools_video_consumer_unittest.cc
+index 618542adc527206818379b7aff6c1eee4cff491c..2f6185d3706ffc45fde385197d688ab25701421e 100644
+--- content/browser/devtools/devtools_video_consumer_unittest.cc
++++ content/browser/devtools/devtools_video_consumer_unittest.cc
+@@ -60,6 +60,7 @@ class MockFrameSinkVideoCapturer : public viz::mojom::FrameSinkVideoCapturer {
+ 
+   // This is never called.
+   MOCK_METHOD1(SetFormat, void(media::VideoPixelFormat format));
++  MOCK_METHOD1(SetAutoHdrFormat, void(bool enabled));
+   void SetMinCapturePeriod(base::TimeDelta min_capture_period) final {
+     min_capture_period_ = min_capture_period;
+     MockSetMinCapturePeriod(min_capture_period_);
+diff --git content/browser/media/capture/frame_sink_video_capture_device_unittest.cc content/browser/media/capture/frame_sink_video_capture_device_unittest.cc
+index cfd0c7c7e88e6f212618cc574bbac369f6438ff5..e7cd661e5c8aaf93ae2dda3b247ae7316d829ca1 100644
+--- content/browser/media/capture/frame_sink_video_capture_device_unittest.cc
++++ content/browser/media/capture/frame_sink_video_capture_device_unittest.cc
+@@ -98,6 +98,7 @@ class MockFrameSinkVideoCapturer : public viz::mojom::FrameSinkVideoCapturer {
+   }
+ 
+   MOCK_METHOD1(SetFormat, void(media::VideoPixelFormat format));
++  MOCK_METHOD1(SetAutoHdrFormat, void(bool enabled));
+   MOCK_METHOD1(SetMinCapturePeriod, void(base::TimeDelta min_period));
+   MOCK_METHOD1(SetMinSizeChangePeriod, void(base::TimeDelta));
+   MOCK_METHOD2(SetAnimationFpsLockIn,
+diff --git media/base/video_frame_metadata.cc media/base/video_frame_metadata.cc
+index 2fc177520679c60f2b529959d852966479b99559..d349567fd13ded48d025bef39583d9bc40b19861 100644
+--- media/base/video_frame_metadata.cc
++++ media/base/video_frame_metadata.cc
+@@ -71,6 +71,7 @@ void VideoFrameMetadata::MergeMetadataFrom(
+   MERGE_OPTIONAL_FIELD(root_scroll_offset_x, metadata_source);
+   MERGE_OPTIONAL_FIELD(root_scroll_offset_y, metadata_source);
+   MERGE_OPTIONAL_FIELD(top_controls_visible_height, metadata_source);
++  MERGE_OPTIONAL_FIELD(content_color_usage, metadata_source);
+   MERGE_OPTIONAL_FIELD(decode_begin_time, metadata_source);
+   MERGE_OPTIONAL_FIELD(decode_end_time, metadata_source);
+   MERGE_OPTIONAL_FIELD(processing_time, metadata_source);
+diff --git media/base/video_frame_metadata.h media/base/video_frame_metadata.h
+index 17ce4396bb145e86a7e6c3199799da49f8bb002b..32977644b94daad182b97d11cebceec319beef10 100644
+--- media/base/video_frame_metadata.h
++++ media/base/video_frame_metadata.h
+@@ -16,6 +16,7 @@
+ #include "media/base/media_export.h"
+ #include "media/base/video_transformation.h"
+ #include "media/gpu/buildflags.h"
++#include "ui/gfx/display_color_spaces.h"
+ #include "ui/gfx/geometry/rect.h"
+ 
+ #if BUILDFLAG(IS_ANDROID)
+@@ -200,6 +201,10 @@ struct MEDIA_EXPORT VideoFrameMetadata {
+   std::optional<double> root_scroll_offset_y;
+   std::optional<double> top_controls_visible_height;
+ 
++  // The widest colours a captured frame's content uses, set by capturers that
++  // pick the frame's format from it.
++  std::optional<gfx::ContentColorUsage> content_color_usage;
++
+   // If present, this field represents the local time at which the VideoFrame
+   // was decoded from whichever format it was encoded in. Sometimes only
+   // DECODE_END_TIME will be present.
+diff --git media/mojo/mojom/media_types.mojom media/mojo/mojom/media_types.mojom
+index 51165c0fe3d74caa2f92af90dc0e2c4031c4d0e5..42d18f30394beab6c2f906990631233cd18a0ef1 100644
+--- media/mojo/mojom/media_types.mojom
++++ media/mojo/mojom/media_types.mojom
+@@ -20,6 +20,7 @@ import "mojo/public/mojom/base/unguessable_token.mojom";
+ import "ui/gfx/geometry/mojom/geometry.mojom";
+ import "ui/gfx/mojom/buffer_types.mojom";
+ import "ui/gfx/mojom/color_space.mojom";
++import "ui/gfx/mojom/display_color_spaces.mojom";
+ import "ui/gfx/mojom/hdr_metadata.mojom";
+ 
+ // See media/base/audio_codecs.h for descriptions.
+@@ -461,6 +462,8 @@ struct VideoFrameMetadata {
+ 
+   double? top_controls_visible_height;
+ 
++  gfx.mojom.ContentColorUsage? content_color_usage;
++
+   mojo_base.mojom.TimeTicks? decode_begin_time;
+   mojo_base.mojom.TimeTicks? decode_end_time;
+ 
+diff --git media/mojo/mojom/video_frame_metadata_mojom_traits.cc media/mojo/mojom/video_frame_metadata_mojom_traits.cc
+index ced2a1428f696f56d32019b63e4b92d4181f5bc3..8adc13abafd9b609b77e18530bb7ff6b1b477cf1 100644
+--- media/mojo/mojom/video_frame_metadata_mojom_traits.cc
++++ media/mojo/mojom/video_frame_metadata_mojom_traits.cc
+@@ -109,6 +109,9 @@ bool StructTraits<media::mojom::VideoFrameMetadataDataView,
+   output->root_scroll_offset_x = input.root_scroll_offset_x();
+   output->root_scroll_offset_y = input.root_scroll_offset_y();
+   output->top_controls_visible_height = input.top_controls_visible_height();
++  if (!input.ReadContentColorUsage(&output->content_color_usage)) {
++    return false;
++  }
+   output->frame_rate = input.frame_rate();
+   output->rtp_timestamp = input.rtp_timestamp();
+ 
+diff --git media/mojo/mojom/video_frame_metadata_mojom_traits.h media/mojo/mojom/video_frame_metadata_mojom_traits.h
+index f9567838d8afe8ea3e50c2bb8045d6f6a5521bdc..02231f6ae008110c1a69e6633ff92943613f3d21 100644
+--- media/mojo/mojom/video_frame_metadata_mojom_traits.h
++++ media/mojo/mojom/video_frame_metadata_mojom_traits.h
+@@ -16,6 +16,7 @@
+ #include "media/mojo/mojom/video_transformation_mojom_traits.h"
+ #include "mojo/public/cpp/bindings/struct_traits.h"
+ #include "ui/gfx/geometry/mojom/geometry_mojom_traits.h"
++#include "ui/gfx/mojom/display_color_spaces_mojom_traits.h"
+ 
+ #if BUILDFLAG(IS_ANDROID)
+ #include "gpu/ipc/common/vulkan_ycbcr_info_mojom_traits.h"
+@@ -138,6 +139,11 @@ struct StructTraits<media::mojom::VideoFrameMetadataDataView,
+     return input.top_controls_visible_height;
+   }
+ 
++  static std::optional<gfx::ContentColorUsage> content_color_usage(
++      const media::VideoFrameMetadata& input) {
++    return input.content_color_usage;
++  }
++
+   static std::optional<double> frame_rate(
+       const media::VideoFrameMetadata& input) {
+     return input.frame_rate;
+diff --git media/mojo/mojom/video_frame_metadata_mojom_traits_unittest.cc media/mojo/mojom/video_frame_metadata_mojom_traits_unittest.cc
+index f8948a0ead0d5abf4ed977c98424e30a123b8152..e129806fe7039c024bdf5b462804aaccf30abd85 100644
+--- media/mojo/mojom/video_frame_metadata_mojom_traits_unittest.cc
++++ media/mojo/mojom/video_frame_metadata_mojom_traits_unittest.cc
+@@ -83,6 +83,7 @@ TEST_F(VideoFrameMetadataStructTraitsTest, EmptyMetadata) {
+   EXPECT_FALSE(metadata_out.root_scroll_offset_x.has_value());
+   EXPECT_FALSE(metadata_out.root_scroll_offset_y.has_value());
+   EXPECT_FALSE(metadata_out.top_controls_visible_height.has_value());
++  EXPECT_FALSE(metadata_out.content_color_usage.has_value());
+   EXPECT_FALSE(metadata_out.frame_rate.has_value());
+   EXPECT_FALSE(metadata_out.rtp_timestamp.has_value());
+   EXPECT_FALSE(metadata_out.receive_time.has_value());
+@@ -149,6 +150,7 @@ TEST_F(VideoFrameMetadataStructTraitsTest, ValidMetadata) {
+   metadata_in.root_scroll_offset_x = 100.2;
+   metadata_in.root_scroll_offset_y = 200.1;
+   metadata_in.top_controls_visible_height = 25.5;
++  metadata_in.content_color_usage = gfx::ContentColorUsage::kHDR;
+   metadata_in.frame_rate = 29.94;
+   metadata_in.rtp_timestamp = 1.0;
+ 
+@@ -211,6 +213,7 @@ TEST_F(VideoFrameMetadataStructTraitsTest, ValidMetadata) {
+             metadata_out.root_scroll_offset_y);
+   EXPECT_EQ(metadata_in.top_controls_visible_height,
+             metadata_out.top_controls_visible_height);
++  EXPECT_EQ(metadata_in.content_color_usage, metadata_out.content_color_usage);
+   EXPECT_EQ(metadata_in.frame_rate, metadata_out.frame_rate);
+   EXPECT_EQ(metadata_in.rtp_timestamp, metadata_out.rtp_timestamp);
+   EXPECT_EQ(metadata_in.receive_time, metadata_out.receive_time);
+diff --git remoting/host/chromeos/frame_sink_desktop_capturer_unittest.cc remoting/host/chromeos/frame_sink_desktop_capturer_unittest.cc
+index 3b68aa3844b0616255e3873abfaf188973ebbb21..a4c49fdfce8e9ef591868be371cddf1ea7226ccf 100644
+--- remoting/host/chromeos/frame_sink_desktop_capturer_unittest.cc
++++ remoting/host/chromeos/frame_sink_desktop_capturer_unittest.cc
+@@ -190,6 +190,7 @@ class MockFrameSinkVideoCapturer : public viz::mojom::FrameSinkVideoCapturer {
+   }
+ 
+   MOCK_METHOD(void, SetFormat, (VideoPixelFormat format));
++  MOCK_METHOD(void, SetAutoHdrFormat, (bool enabled));
+ 
+   MOCK_METHOD(void, SetMinCapturePeriod, (base::TimeDelta min_period));
+ 
+diff --git services/viz/privileged/mojom/compositing/frame_sink_video_capture.mojom services/viz/privileged/mojom/compositing/frame_sink_video_capture.mojom
+index 461ab56a228cee996aab06fa64d8f3e02508adb0..c95a634451f91e6eac3a5d2d339515bac699ba07 100644
+--- services/viz/privileged/mojom/compositing/frame_sink_video_capture.mojom
++++ services/viz/privileged/mojom/compositing/frame_sink_video_capture.mojom
+@@ -124,6 +124,17 @@ interface FrameSinkVideoCapturer {
+   // Default, if never called: PIXEL_FORMAT_I420.
+   SetFormat(media.mojom.VideoPixelFormat format);
+ 
++  // While enabled with a PIXEL_FORMAT_ARGB format and shared image buffers,
++  // frames whose content (the target and every surface it embeds) uses HDR
++  // are captured in PIXEL_FORMAT_RGBAF16, in the compositor's colour space for
++  // HDR, until about a second after the content stops using HDR. Every frame
++  // then carries its content colour usage in its metadata. If half-float
++  // buffers can't be allocated, capture stays ARGB. Disabling it ends
++  // half-float frames from the next frame on.
++  //
++  // Default, if never called: false.
++  SetAutoHdrFormat(bool enabled);
++
+   // Specifies the maximum rate of capture in terms of a minimum time period
+   // (min_period = 1/max_frame_rate).
+   //

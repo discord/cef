@@ -185,11 +185,11 @@
       "windows": "8f211699a44daedd96ae2a89bbf3a8f2abc229f3"
     },
     "15601": {
-      "comment": "Added November 13, 2026.",
-      "linux": "ec236b3f950f47396e034963940e941d5276e74a",
-      "mac": "1df019bf50de0dcc976927a740a7cb7bd7614608",
+      "comment": "Added November 19, 2026.",
+      "linux": "783acc49cfd714c7dba2b6219960b6aec7f72486",
+      "mac": "053488a0597c9a46b3dc0d9180d97d3ec86fe408",
       "sandbox_compat": "3b66cadf26145637",
-      "windows": "3be09f170e31ab5d5088887491bee7860be95cc4"
+      "windows": "4568689c6ec906f4155c96d97fa5e1164690845a"
     }
   },
   "last": "15601",

@@ -31,6 +31,7 @@
 #include "components/viz/common/frame_sinks/begin_frame_args.h"
 #include "components/viz/common/frame_sinks/copy_output_request.h"
 #include "components/viz/common/frame_sinks/delay_based_time_source.h"
+#include "components/viz/common/resources/shared_image_format.h"
 #include "components/viz/common/surfaces/frame_sink_id_allocator.h"
 #include "components/viz/common/switches.h"
 #include "content/browser/bad_message.h"
@@ -53,6 +54,8 @@
 #include "ui/events/blink/blink_event_util.h"
 #include "ui/events/gesture_detection/gesture_provider_config_helper.h"
 #include "ui/events/velocity_tracker/motion_event.h"
+#include "ui/gfx/color_space.h"
+#include "ui/gfx/display_color_spaces.h"
 #include "ui/gfx/geometry/dip_util.h"
 #include "ui/gfx/geometry/size_conversions.h"
 #include "ui/touch_selection/touch_selection_controller.h"
@@ -76,6 +79,25 @@ display::ScreenInfo ScreenInfoFrom(const CefScreenInfo& src) {
   screenInfo.available_rect =
       gfx::Rect(src.available_rect.x, src.available_rect.y,
                 src.available_rect.width, src.available_rect.height);
+
+  // An HDR display composites HDR content in extended sRGB half-float, as
+  // Chrome does on macOS, so frames above SDR white keep their highlights and
+  // the half-float capture is sRGB-encoded like the 8-bit one. Every other
+  // usage stays sRGB.
+  if (src.hdr_max_luminance_relative > 1.f) {
+    gfx::DisplayColorSpaces spaces(gfx::ColorSpace::CreateSRGB());
+    for (const bool needs_alpha : {false, true}) {
+      spaces.SetOutputColorSpaceAndFormat(
+          gfx::ContentColorUsage::kHDR, needs_alpha,
+          gfx::ColorSpace::CreateExtendedSRGB(),
+          viz::SinglePlaneFormat::kRGBA_F16);
+    }
+    spaces.SetHDRMaxLuminanceRelative(src.hdr_max_luminance_relative);
+    if (src.sdr_white_level > 0.f) {
+      spaces.SetSDRMaxLuminanceNits(src.sdr_white_level);
+    }
+    screenInfo.display_color_spaces = spaces;
+  }
 
   return screenInfo;
 }
@@ -436,6 +458,7 @@ void CefRenderWidgetHostViewOSR::ShowWithVisibility(
       video_consumer_ =
           std::make_unique<CefVideoConsumerOSR>(this, use_shared_texture_);
       UpdateFrameRate();
+      UpdateDynamicRange();
     } else {
       video_consumer_->SetActive(true);
     }
@@ -1767,6 +1790,8 @@ bool CefRenderWidgetHostViewOSR::SetScreenInfo() {
     return false;
   }
 
+  UpdateDynamicRange();
+
   // Notify the guest hosts if any.
   for (auto guest_host_view : guest_host_views_) {
     content::RenderWidgetHostImpl* rwhi = guest_host_view->render_widget_host();
@@ -1781,6 +1806,17 @@ bool CefRenderWidgetHostViewOSR::SetScreenInfo() {
   }
 
   return true;
+}
+
+void CefRenderWidgetHostViewOSR::UpdateDynamicRange() {
+  const gfx::DisplayColorSpaces& spaces =
+      screen_infos_.current().display_color_spaces;
+  if (compositor_) {
+    compositor_->SetDisplayColorSpaces(spaces);
+  }
+  if (video_consumer_) {
+    video_consumer_->SetHdr(spaces.SupportsHDR());
+  }
 }
 
 bool CefRenderWidgetHostViewOSR::SetViewBounds() {

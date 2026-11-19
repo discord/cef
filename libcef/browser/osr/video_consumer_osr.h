@@ -22,6 +22,10 @@ class CefVideoConsumerOSR : public viz::mojom::FrameSinkVideoConsumer {
 
   void SetActive(bool active);
   void SetFrameRate(base::TimeDelta frame_rate);
+
+  // Whether the screen is HDR: frames whose content uses HDR are then captured
+  // in half-float (shared textures only).
+  void SetHdr(bool hdr);
   void SizeChanged(const gfx::Size& size_in_pixels);
   void RequestRefreshFrame(const std::optional<gfx::Rect>& bounds_in_pixels);
 
@@ -45,6 +49,7 @@ class CefVideoConsumerOSR : public viz::mojom::FrameSinkVideoConsumer {
   std::unique_ptr<viz::ClientFrameSinkVideoCapturer> video_capturer_;
 
   gfx::Size size_in_pixels_;
+  bool hdr_ = false;
   std::optional<gfx::Rect> bounds_in_pixels_;
 };
 

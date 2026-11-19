@@ -2011,6 +2011,29 @@ typedef struct _cef_screen_info_t {
   /// available surface for rendering popup views.
   ///
   cef_rect_t available_rect;
+
+#if CEF_API_ADDED(15601)
+  ///
+  /// The brightest colour the display shows now, as a multiple of SDR white:
+  /// its HDR headroom. Above 1.0, windowless rendering treats the display as
+  /// HDR: pages match `dynamic-range: high`, HDR content composites above SDR
+  /// white and frames whose content uses HDR are painted in
+  /// CEF_COLOR_TYPE_RGBA_F16. 1.0 or less (the default 0 included) is an SDR
+  /// display: HDR content is tone-mapped to SDR and every frame stays 8-bit.
+  /// Report 1.0 whenever the client will draw the page as SDR, such as when
+  /// the user limited the dynamic range.
+  ///
+  float hdr_max_luminance_relative;
+
+  ///
+  /// The luminance of SDR white on the display, in nits, as the OS sets it
+  /// (for example Windows' "SDR content brightness"). HDR content given in
+  /// absolute luminance (PQ, HLG) is placed against it. Used only when
+  /// |hdr_max_luminance_relative| is above 1.0. 0 or less uses Chromium's
+  /// default of 203 nits.
+  ///
+  float sdr_white_level;
+#endif
 } cef_screen_info_t;
 
 ///

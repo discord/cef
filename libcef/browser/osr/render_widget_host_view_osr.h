@@ -329,6 +329,10 @@ class CefRenderWidgetHostViewOSR
  private:
   void SetFrameRate();
   bool SetScreenInfo();
+
+  // Hands the screen's colour spaces to the compositor and the capturer: HDR
+  // content composites and is captured above SDR white only on an HDR screen.
+  void UpdateDynamicRange();
   bool SetViewBounds();
   bool SetRootLayerSize(bool force);
 

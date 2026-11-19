@@ -31,6 +31,8 @@
 #define CEF_INCLUDE_INTERNAL_CEF_TYPES_COLOR_H_
 #pragma once
 
+#include "include/cef_api_hash.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -48,6 +50,15 @@ typedef enum {
   /// BGRA with 8 bits per pixel (32bits total).
   ///
   CEF_COLOR_TYPE_BGRA_8888,
+
+#if CEF_API_ADDED(15601)
+  ///
+  /// RGBA with 16-bit half-float channels (64bits total). Values above 1.0 are
+  /// brighter than SDR white. Only sent to clients whose CefScreenInfo reports
+  /// an HDR display (|hdr_max_luminance_relative| above 1.0).
+  ///
+  CEF_COLOR_TYPE_RGBA_F16,
+#endif
 
   CEF_COLOR_TYPE_NUM_VALUES,
 } cef_color_type_t;
