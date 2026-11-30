@@ -1,0 +1,45 @@
+diff --git BUILD.gn BUILD.gn
+index 4e2e57ad83be5de10fb7322fbb5ec28fadcb17d8..14ddafc19a79cb3205fd49cf0b7077731c7b326b 100644
+--- BUILD.gn
++++ BUILD.gn
+@@ -485,9 +485,23 @@ if (is_component_ffmpeg) {
+       sources = [ "$target_gen_dir/ffmpeg.def" ]
+     }
+ 
++    # Linux only: versioned exports, so a system FFmpeg in the same process
++    # and this one never bind to each other's symbols. ld64 has no version
++    # scripts, and macOS's two-level namespace already keeps them apart.
++    if (is_linux) {
++      _version_script = "chromium/symbol_versions.map"
++      inputs = [ _version_script ]
++      ldflags += [ "-Wl,--version-script=" +
++                   rebase_path(_version_script, root_build_dir) ]
++    }
++
+     if (!is_component_build) {
+       if (is_mac) {
+-        ldflags += [ "-Wl,-install_name,@rpath/libffmpeg.dylib" ]
++        # @loader_path, not @rpath: executables the build runs from the output
++        # directory (v8_context_snapshot_generator) have no rpath, and find the
++        # library beside them. A binary that ships moves it and rewrites its
++        # own reference (CEF's framework: @rpath, through Libraries/).
++        ldflags += [ "-Wl,-install_name,@loader_path/libffmpeg.dylib" ]
+       } else if (is_linux) {
+         all_dependent_configs =
+             [ "//build/config/gcc:rpath_for_built_shared_libraries" ]
+diff --git chromium/symbol_versions.map chromium/symbol_versions.map
+new file mode 100644
+index 0000000000000000000000000000000000000000..e65671ee7e15be461f0329e3e6cdab5191dfbc71
+--- /dev/null
++++ chromium/symbol_versions.map
+@@ -0,0 +1,10 @@
++/*
++ * Gives every symbol libffmpeg.so exports the version CHROMIUM_FFMPEG
++ * (Linux). A system FFmpeg loaded into the same process defines the same
++ * names under its own versions (LIBAVCODEC_61, ...): neither then binds to
++ * the other's. A library replacing libffmpeg.so must be linked with this
++ * script, or libcef won't load against it.
++ */
++CHROMIUM_FFMPEG {
++  global: *;
++};

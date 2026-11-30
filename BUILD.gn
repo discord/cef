@@ -108,6 +108,7 @@ import("//mojo/public/tools/bindings/mojom.gni")
 import("//printing/buildflags/buildflags.gni")
 import("//rlz/buildflags/buildflags.gni")
 import("//testing/test.gni")
+import("//third_party/ffmpeg/ffmpeg_options.gni")
 import("//third_party/icu/config.gni")
 import("//third_party/widevine/cdm/widevine.gni")
 import("//tools/grit/repack.gni")
@@ -1900,6 +1901,23 @@ if (is_mac) {
     ]
   }
 
+  if (is_component_ffmpeg) {
+    # A separate FFmpeg library (libffmpeg.dylib) goes in the Libraries
+    # directory beside the CEF binary, which finds it through the framework's
+    # rpath below.
+    bundle_data("cef_framework_ffmpeg_binaries") {
+      sources = [
+        "$root_out_dir/libffmpeg.dylib",
+      ]
+      outputs = [
+        "{{bundle_contents_dir}}/Libraries/{{source_file_part}}",
+      ]
+      public_deps = [
+        "//third_party/ffmpeg",
+      ]
+    }
+  }
+
   mac_framework_bundle("cef_framework") {
     # Necessary because the libcef_test_support target is testonly.
     testonly = true
@@ -1925,6 +1943,10 @@ if (is_mac) {
       deps += [ ":cef_framework_angle_binaries" ]
     }
 
+    if (is_component_ffmpeg) {
+      deps += [ ":cef_framework_ffmpeg_binaries" ]
+    }
+
     configs += [
       ":libcef_autogen_config",
       ":libcef_includes_config",
@@ -1938,6 +1960,20 @@ if (is_mac) {
       "-current_version",
       cef_dylib_version,
     ]
+
+    if (is_component_ffmpeg && !is_component_build) {
+      # libffmpeg.dylib's install name is @loader_path/libffmpeg.dylib
+      # (discord_ffmpeg_loader_path), so the build's own tools find it beside
+      # them in the output directory. The framework binary loads it from
+      # Libraries/ instead: rewrite its reference to @rpath/libffmpeg.dylib
+      # and add an rpath to Libraries/, which is beside the binary
+      # (Versions/A/$output_name). As Electron's framework does.
+      ldflags += [
+        "-rpath",
+        "@loader_path/Libraries",
+        "-Wcrl,installnametool,-change,@loader_path/libffmpeg.dylib,@rpath/libffmpeg.dylib",
+      ]
+    }
 
     if (is_component_build) {
       # Set up the rpath for the framework so that it can find dylibs in the
