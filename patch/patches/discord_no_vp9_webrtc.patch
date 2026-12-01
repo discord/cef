@@ -1,0 +1,55 @@
+diff --git media/engine/internal_encoder_factory.cc media/engine/internal_encoder_factory.cc
+index acf38e7cabd131d85e17f2ef36d2107a9d39dbe2..f83ed5a0e07e1016ec04d1d5f01e684581637d0a 100644
+--- media/engine/internal_encoder_factory.cc
++++ media/engine/internal_encoder_factory.cc
+@@ -25,7 +25,9 @@
+ #include "api/video_codecs/video_encoder_factory_template_libaom_av1_adapter.h"  // nogncheck
+ #endif
+ #include "api/video_codecs/video_encoder_factory_template_libvpx_vp8_adapter.h"
++#if defined(RTC_ENABLE_VP9)
+ #include "api/video_codecs/video_encoder_factory_template_libvpx_vp9_adapter.h"
++#endif
+ #if defined(WEBRTC_USE_H264)
+ #include "api/video_codecs/video_encoder_factory_template_open_h264_adapter.h"  // nogncheck
+ #endif
+@@ -33,14 +35,20 @@
+ namespace webrtc {
+ namespace {
+ 
+-using Factory = VideoEncoderFactoryTemplate<LibvpxVp8EncoderTemplateAdapter,
++using Factory = VideoEncoderFactoryTemplate<LibvpxVp8EncoderTemplateAdapter
+ #if defined(WEBRTC_USE_H264)
+-                                            OpenH264EncoderTemplateAdapter,
++                                            ,
++                                            OpenH264EncoderTemplateAdapter
+ #endif
+ #if defined(RTC_USE_LIBAOM_AV1_ENCODER)
+-                                            LibaomAv1EncoderTemplateAdapter,
++                                            ,
++                                            LibaomAv1EncoderTemplateAdapter
++#endif
++#if defined(RTC_ENABLE_VP9)
++                                            ,
++                                            LibvpxVp9EncoderTemplateAdapter
+ #endif
+-                                            LibvpxVp9EncoderTemplateAdapter>;
++                                            >;
+ }  // namespace
+ 
+ std::vector<SdpVideoFormat> InternalEncoderFactory::GetSupportedFormats()
+diff --git rtc_base/experiments/encoder_info_settings.cc rtc_base/experiments/encoder_info_settings.cc
+index 4acfeacaa3aae1497e2336eeac0b157f793f8fce..8b6cf25065b248c51d5f5dc6a34061e0f1f3a9d0 100644
+--- rtc_base/experiments/encoder_info_settings.cc
++++ rtc_base/experiments/encoder_info_settings.cc
+@@ -258,9 +258,11 @@ LibvpxVp8EncoderInfoSettings::LibvpxVp8EncoderInfoSettings(
+     const FieldTrialsView& field_trials)
+     : EncoderInfoSettings(field_trials, "WebRTC-VP8-GetEncoderInfoOverride") {}
+ 
++#if defined(RTC_ENABLE_VP9)
+ LibvpxVp9EncoderInfoSettings::LibvpxVp9EncoderInfoSettings(
+     const FieldTrialsView& field_trials)
+     : EncoderInfoSettings(field_trials, "WebRTC-VP9-GetEncoderInfoOverride") {}
++#endif
+ 
+ LibaomAv1EncoderInfoSettings::LibaomAv1EncoderInfoSettings(
+     const FieldTrialsView& field_trials)

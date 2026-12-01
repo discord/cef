@@ -1,0 +1,607 @@
+diff --git media/base/supported_types.cc media/base/supported_types.cc
+index 2cb096a2791e91226b99cbaef745c098f7333e33..36dc54192d5c0ab1df937b2ba1b25f46caa326ff 100644
+--- media/base/supported_types.cc
++++ media/base/supported_types.cc
+@@ -254,30 +254,14 @@ bool IsDecoderVp9ProfileSupported(const VideoType& type) {
+ #if BUILDFLAG(IS_ANDROID)
+   // After Q, all VP9 profiles are required by Android
+   return IsColorSpaceSupported(type.color_space);
+-#elif BUILDFLAG(ENABLE_LIBVPX)
+-  // High bit depth capabilities may be toggled via LibVPX config flags.
+-  static const bool vpx_supports_hbd = (vpx_codec_get_caps(vpx_codec_vp9_dx()) &
+-                                        VPX_CODEC_CAP_HIGHBITDEPTH) != 0;
+-
+-  // Color management required for HDR to not look terrible.
+-  if (!IsColorSpaceSupported(type.color_space)) {
+-    return false;
+-  }
+-
+-  switch (type.profile) {
+-    // LibVPX always supports Profiles 0 and 1.
+-    case VP9PROFILE_PROFILE0:
+-    case VP9PROFILE_PROFILE1:
+-      return true;
+-    case VP9PROFILE_PROFILE2:
+-    case VP9PROFILE_PROFILE3:
+-      return vpx_supports_hbd;
+-    default:
+-      NOTREACHED();
+-  }
+ #else
+-  return false;
+-#endif  // BUILDFLAG(ENABLE_LIBVPX)
++  // Discord: VP9 decodes only through a platform decoder (VA-API,
++  // VideoToolbox, Media Foundation), never libvpx, which is built without it.
++  // Color management required for HDR to not look terrible.
++  return IsColorSpaceSupported(type.color_space) &&
++         GetSupplementalDecoderVideoProfileCache()->IsProfileSupported(
++             type.profile);
++#endif  // BUILDFLAG(IS_ANDROID)
+ }
+ 
+ bool IsDecoderAV1Supported(const VideoType& type) {
+@@ -372,25 +356,8 @@ bool IsEncoderVp8BuiltInVideoType(const VideoType& type) {
+ }
+ 
+ bool IsEncoderVp9BuiltInVideoType(const VideoType& type) {
+-#if BUILDFLAG(ENABLE_LIBVPX)
+-  // High bit depth capabilities may be toggled via LibVPX config flags.
+-  static const bool vpx_supports_hbd = (vpx_codec_get_caps(vpx_codec_vp9_dx()) &
+-                                        VPX_CODEC_CAP_HIGHBITDEPTH) != 0;
+-
+-  switch (type.profile) {
+-    // LibVPX always supports Profiles 0 and 1.
+-    case VP9PROFILE_PROFILE0:
+-    case VP9PROFILE_PROFILE1:
+-      return true;
+-    case VP9PROFILE_PROFILE2:
+-    case VP9PROFILE_PROFILE3:
+-      return vpx_supports_hbd;
+-    default:
+-      NOTREACHED();
+-  }
+-#else
++  // Discord: this build has no VP9 encoder; libvpx is built without it.
+   return false;
+-#endif  // BUILDFLAG(ENABLE_LIBVPX)
+ }
+ 
+ bool IsEncoderAv1BuiltInVideoType(const VideoType& type) {
+@@ -560,10 +527,12 @@ bool IsEncoderOptionalVideoType(const media::VideoType& type) {
+     case media::VideoCodec::kHEVC:
+       // HEVC only has platform encoder support.
+       return BUILDFLAG(PLATFORM_HAS_OPTIONAL_HEVC_ENCODE_SUPPORT);
++    case media::VideoCodec::kVP9:
++      // Discord: no VP9 encoder of any kind, the platform's included.
++      return false;
+     case media::VideoCodec::kH264:
+     case media::VideoCodec::kAV1:
+     case media::VideoCodec::kVP8:
+-    case media::VideoCodec::kVP9:
+       // Check the optional video type when the requested encoding profile does
+       // not match the built‑in type, or when the built‑in encoder is not
+       // available.
+@@ -586,7 +555,8 @@ bool IsDecoderBuiltInVideoCodec(VideoCodec codec) {
+ #endif  // BUILDFLAG(ENABLE_FFMPEG_VIDEO_DECODERS) &&
+         // BUILDFLAG(USE_PROPRIETARY_CODECS)
+ #if BUILDFLAG(ENABLE_LIBVPX)
+-  if (codec == VideoCodec::kVP8 || codec == VideoCodec::kVP9) {
++  // Discord: libvpx decodes VP8 only.
++  if (codec == VideoCodec::kVP8) {
+     return true;
+   }
+ #endif  // BUILDFLAG(ENABLE_LIBVPX)
+diff --git media/filters/vpx_video_decoder.cc media/filters/vpx_video_decoder.cc
+index 0de2f4a42e2d4aae580c87796bb788d7b7be77f5..4bfd6624b3c5607f2841d235e2b37700150f0d77 100644
+--- media/filters/vpx_video_decoder.cc
++++ media/filters/vpx_video_decoder.cc
+@@ -62,11 +62,10 @@ static std::unique_ptr<vpx_codec_ctx> InitializeVpxContext(
+   vpx_config.h = config.coded_size().height();
+   vpx_config.threads = GetVpxVideoDecoderThreadCount(config);
+ 
+-  vpx_codec_err_t status = vpx_codec_dec_init(context.get(),
+-                                              config.codec() == VideoCodec::kVP9
+-                                                  ? vpx_codec_vp9_dx()
+-                                                  : vpx_codec_vp8_dx(),
+-                                              &vpx_config, 0 /* flags */);
++  // Discord: VP8 only. libvpx is built without VP9, which decodes only
++  // through a platform decoder.
++  vpx_codec_err_t status = vpx_codec_dec_init(
++      context.get(), vpx_codec_vp8_dx(), &vpx_config, 0 /* flags */);
+   if (status == VPX_CODEC_OK)
+     return context;
+ 
+@@ -209,7 +208,7 @@ void VpxVideoDecoder::Reset(base::OnceClosure reset_cb) {
+ 
+ bool VpxVideoDecoder::ConfigureDecoder(const VideoDecoderConfig& config) {
+   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+-  if (config.codec() != VideoCodec::kVP8 && config.codec() != VideoCodec::kVP9)
++  if (config.codec() != VideoCodec::kVP8)
+     return false;
+ 
+   DCHECK(!vpx_codec_);
+diff --git media/gpu/gpu_video_encode_accelerator_factory.cc media/gpu/gpu_video_encode_accelerator_factory.cc
+index f66ccc9020c2a932e76f80d4cfd97c6f5f6b3e55..bf522cdb1df84845ea68a1a980957827aa094ba0 100644
+--- media/gpu/gpu_video_encode_accelerator_factory.cc
++++ media/gpu/gpu_video_encode_accelerator_factory.cc
+@@ -260,12 +260,12 @@ VideoEncodeAccelerator::SupportedProfiles GetSupportedProfilesInternal(
+     });
+   }
+ 
+-  if (gpu_workarounds.disable_accelerated_vp9_encode) {
+-    std::erase_if(profiles, [](const auto& vea_profile) {
+-      return vea_profile.profile >= VP9PROFILE_PROFILE0 &&
+-             vea_profile.profile <= VP9PROFILE_PROFILE3;
+-    });
+-  }
++  // Discord: this build has no VP9 encoder, so no hardware or OS VP9
++  // encoder is offered to WebRTC, WebCodecs or MediaRecorder.
++  std::erase_if(profiles, [](const auto& vea_profile) {
++    return vea_profile.profile >= VP9PROFILE_PROFILE0 &&
++           vea_profile.profile <= VP9PROFILE_PROFILE3;
++  });
+ 
+   if (gpu_workarounds.disable_accelerated_h264_encode) {
+     std::erase_if(profiles, [](const auto& vea_profile) {
+@@ -294,6 +294,12 @@ GpuVideoEncodeAcceleratorFactory::CreateVEA(
+   if (!media_log)
+     media_log = std::make_unique<media::NullMediaLog>();
+ 
++  // Discord: no VP9 encoder, whatever a caller asks for.
++  if (config.output_profile >= VP9PROFILE_PROFILE0 &&
++      config.output_profile <= VP9PROFILE_PROFILE3) {
++    return EncoderStatus(EncoderStatus::Codes::kEncoderUnsupportedProfile);
++  }
++
+   EncoderStatus initialization_err{
+       EncoderStatus::Codes::kEncoderInitializationError};
+   const std::vector<VEAFactoryFunction>& create_vea_functions =
+diff --git media/gpu/vaapi/BUILD.gn media/gpu/vaapi/BUILD.gn
+index 0dae890813ce511cf4c6d7d0fa4ab1d8bcd62926..899707e0facff54ef5b34fc11241506d6fffc0b6 100644
+--- media/gpu/vaapi/BUILD.gn
++++ media/gpu/vaapi/BUILD.gn
+@@ -65,8 +65,8 @@ source_set("vaapi") {
+     "vp8_vaapi_video_encoder_delegate.h",
+     "vp9_vaapi_video_decoder_delegate.cc",
+     "vp9_vaapi_video_decoder_delegate.h",
+-    "vp9_vaapi_video_encoder_delegate.cc",
+-    "vp9_vaapi_video_encoder_delegate.h",
++
++    # Discord: no VP9 encoder (vp9_vaapi_video_encoder_delegate.cc).
+   ]
+   if (enable_hevc_parser_and_hw_decoder) {
+     sources += [
+@@ -190,7 +190,6 @@ source_set("unit_test") {
+     "h264_vaapi_video_encoder_delegate_unittest.cc",
+     "vaapi_video_encode_accelerator_unittest.cc",
+     "vaapi_wrapper_unittest.cc",
+-    "vp9_vaapi_video_encoder_delegate_unittest.cc",
+   ]
+   deps = [
+     ":common",
+diff --git media/gpu/vaapi/vaapi_video_encode_accelerator.cc media/gpu/vaapi/vaapi_video_encode_accelerator.cc
+index 6050ea3df881d853256066904f06643338bde856..fc5bf0fdcaa847d3a35f0f9f8d088b1a70ec35f9 100644
+--- media/gpu/vaapi/vaapi_video_encode_accelerator.cc
++++ media/gpu/vaapi/vaapi_video_encode_accelerator.cc
+@@ -52,7 +52,6 @@
+ #include "media/gpu/vaapi/vaapi_utils.h"
+ #include "media/gpu/vaapi/vaapi_wrapper.h"
+ #include "media/gpu/vaapi/vp8_vaapi_video_encoder_delegate.h"
+-#include "media/gpu/vaapi/vp9_vaapi_video_encoder_delegate.h"
+ #include "media/gpu/vp8_reference_frame_vector.h"
+ #include "media/gpu/vp9_reference_frame_vector.h"
+ #include "third_party/perfetto/include/perfetto/tracing/track.h"
+@@ -245,8 +244,9 @@ EncoderStatus VaapiVideoEncodeAccelerator::Initialize(
+   }
+ 
+   const VideoCodec codec = VideoCodecProfileToVideoCodec(config.output_profile);
++  // Discord: no VP9 encoder.
+   if (codec != VideoCodec::kH264 && codec != VideoCodec::kVP8 &&
+-      codec != VideoCodec::kVP9 && codec != VideoCodec::kAV1) {
++      codec != VideoCodec::kAV1) {
+     MEDIA_LOG(ERROR, media_log.get())
+         << "Unsupported profile: " << GetProfileName(config.output_profile);
+     return {EncoderStatus::Codes::kEncoderInitializationError};
+@@ -398,12 +398,6 @@ void VaapiVideoEncodeAccelerator::InitializeTask(const Config& config) {
+             vaapi_wrapper_, error_cb);
+       }
+       break;
+-    case VideoCodec::kVP9:
+-      if (!IsConfiguredForTesting()) {
+-        encoder_ = std::make_unique<VP9VaapiVideoEncoderDelegate>(
+-            vaapi_wrapper_, error_cb);
+-      }
+-      break;
+     case VideoCodec::kAV1:
+       if (!IsConfiguredForTesting()) {
+         encoder_ = std::make_unique<AV1VaapiVideoEncoderDelegate>(
+diff --git media/video/vpx_video_encoder.cc media/video/vpx_video_encoder.cc
+index 8b06f13907a2abce472e1bf02f76f6caaabd7a9b..56d517583053bdfea836ff2d1c011e0fdd7193b6 100644
+--- media/video/vpx_video_encoder.cc
++++ media/video/vpx_video_encoder.cc
+@@ -322,16 +322,10 @@ void VpxVideoEncoder::Initialize(VideoCodecProfile profile,
+   bool is_vp9 = false;
+ 
+   vpx_codec_iface_t* iface = nullptr;
++  // Discord: VP8 only. This build has no VP9 encoder; libvpx is built
++  // without it.
+   if (profile == VP8PROFILE_ANY) {
+     iface = vpx_codec_vp8_cx();
+-  } else if (profile == VP9PROFILE_PROFILE0 || profile == VP9PROFILE_PROFILE1 ||
+-             ((profile == VP9PROFILE_PROFILE2 ||
+-               profile == VP9PROFILE_PROFILE3) &&
+-              // High bit depth encoding is not enabled on all platforms.
+-              (vpx_codec_get_caps(vpx_codec_vp9_cx()) &
+-               VPX_CODEC_CAP_HIGHBITDEPTH))) {
+-    is_vp9 = true;
+-    iface = vpx_codec_vp9_cx();
+   } else {
+     auto status =
+         EncoderStatus(EncoderStatus::Codes::kEncoderUnsupportedProfile)
+diff --git third_party/blink/renderer/modules/mediarecorder/media_recorder_handler.cc third_party/blink/renderer/modules/mediarecorder/media_recorder_handler.cc
+index 198279a970353e045bdaeac6cad280d6ec672b73..2a6b4567203cf4c65e3bcfae6bbd90c939fd6339 100644
+--- third_party/blink/renderer/modules/mediarecorder/media_recorder_handler.cc
++++ third_party/blink/renderer/modules/mediarecorder/media_recorder_handler.cc
+@@ -272,11 +272,12 @@ bool MediaRecorderHandler::CanSupportMimeTypeForCodec(const String& type,
+   const bool video = CanSupportVideoType(type);
+ 
+   // Both |video| and |audio| support empty |codecs|; |type| == "video" supports
+-  // vp8, vp9, h264, avc1, avc3, av01, av1, hvc1, hev1, opus, or pcm; |type| =
++  // vp8, h264, avc1, avc3, av01, av1, hvc1, hev1, opus, or pcm; |type| =
+   // "audio", supports opus or pcm (little-endian 32-bit float).
+   // http://www.webmproject.org/docs/container Sec:"HTML5 Video Type Parameters"
++  // Discord: no vp9; this build has no VP9 encoder.
+   static const char* const kVideoCodecs[] = {
+-      "vp8", "vp9",
++      "vp8",
+ #if BUILDFLAG(USE_PROPRIETARY_CODECS)
+       "h264", "avc1", "avc3",
+ #endif
+@@ -306,7 +307,7 @@ bool MediaRecorderHandler::CanSupportMimeTypeForCodec(const String& type,
+ #if BUILDFLAG(ENABLE_HEVC_PARSER_AND_HW_DECODER)
+         "hvc1", "hev1",
+ #endif
+-        "vp9",  "av01", "opus",
++        "av01", "opus",
+     };
+     static const char* const kAudioCodecsForMp4[] = {
+ #if BUILDFLAG(USE_PROPRIETARY_CODECS)
+diff --git third_party/blink/renderer/modules/mediarecorder/video_track_recorder.cc third_party/blink/renderer/modules/mediarecorder/video_track_recorder.cc
+index 7e7193507afbd76d8f398499cd446b768511e991..c05a17bae2dca008907bbc1890ceea0e02b3f408 100644
+--- third_party/blink/renderer/modules/mediarecorder/video_track_recorder.cc
++++ third_party/blink/renderer/modules/mediarecorder/video_track_recorder.cc
+@@ -259,8 +259,7 @@ std::optional<media::VideoCodecProfile> GetMediaVideoCodecProfileForSwEncoder(
+                  : std::nullopt;
+     case media::VideoCodec::kVP8:
+       return media::VP8PROFILE_ANY;
+-    case media::VideoCodec::kVP9:
+-      return media::VP9PROFILE_MIN;
++    // Discord: no VP9 encoder.
+ #if BUILDFLAG(ENABLE_LIBAOM)
+     case media::VideoCodec::kAV1:
+       return media::AV1PROFILE_MIN;
+@@ -725,7 +724,8 @@ media::VideoCodec VideoTrackRecorderImpl::GetPreferredCodec(
+ 
+   if (type == MediaTrackContainerType::kVideoMp4 ||
+       type == MediaTrackContainerType::kAudioMp4) {
+-    return media::VideoCodec::kVP9;
++    // Discord: AV1, since this build has no VP9 encoder.
++    return media::VideoCodec::kAV1;
+   }
+ 
+   return media::VideoCodec::kVP8;
+diff --git third_party/blink/renderer/modules/webcodecs/video_decoder.cc third_party/blink/renderer/modules/webcodecs/video_decoder.cc
+index b5e7219165ba41a47c049b4e598d7b5c02f8b857..fd2ab671fe60a07c03b868dd760c9c585c3c1f4d 100644
+--- third_party/blink/renderer/modules/webcodecs/video_decoder.cc
++++ third_party/blink/renderer/modules/webcodecs/video_decoder.cc
+@@ -179,18 +179,61 @@ void ParseAv1KeyFrame(const media::DecoderBuffer& buffer,
+                   parser.frame_header().frame_type == libgav1::kFrameKey;
+ }
+ 
++#if BUILDFLAG(ENABLE_LIBVPX)
++// Discord: whether a VP9 frame is a key frame, from its uncompressed header
++// (VP9 bitstream spec, section 6.2), since libvpx is built without VP9 and
++// VP9 decodes only through a platform decoder.
++bool IsVp9KeyFrame(base::span<const uint8_t> data) {
++  // frame_marker (2), the profile (2), profile 3's reserved bit,
++  // show_existing_frame, frame_type, show_frame, error_resilient_mode and a key
++  // frame's 24-bit sync code fit in 5 bytes.
++  if (data.size() < 5) {
++    return false;
++  }
++  size_t pos = 0;
++  auto read_bit = [&]() -> uint32_t {
++    const uint32_t value = (data[pos / 8] >> (7 - pos % 8)) & 1;
++    ++pos;
++    return value;
++  };
++  auto read_bits = [&](int count) {
++    uint32_t value = 0;
++    for (int i = 0; i < count; ++i) {
++      value = (value << 1) | read_bit();
++    }
++    return value;
++  };
++  if (read_bits(2) != 2) {
++    return false;
++  }
++  const uint32_t profile_low_bit = read_bit();
++  const uint32_t profile_high_bit = read_bit();
++  if (profile_low_bit && profile_high_bit) {
++    read_bit();  // reserved_zero
++  }
++  if (read_bit()) {
++    return false;  // show_existing_frame
++  }
++  const bool key_frame = read_bit() == 0;  // frame_type
++  read_bits(2);                            // show_frame, error_resilient_mode
++  return key_frame && read_bits(24) == 0x498342;
++}
++#endif  // BUILDFLAG(ENABLE_LIBVPX)
++
+ void ParseVpxKeyFrame(const media::DecoderBuffer& buffer,
+                       media::VideoCodec codec,
+                       bool* is_key_frame) {
+ #if BUILDFLAG(ENABLE_LIBVPX)
+   auto buffer_span = base::span(buffer);
++  if (codec == media::VideoCodec::kVP9) {
++    *is_key_frame = IsVp9KeyFrame(buffer_span);
++    return;
++  }
+   vpx_codec_stream_info_t stream_info = {0};
+   stream_info.sz = sizeof(vpx_codec_stream_info_t);
+   auto status = vpx_codec_peek_stream_info(
+-      codec == media::VideoCodec::kVP8 ? vpx_codec_vp8_dx()
+-                                       : vpx_codec_vp9_dx(),
+-      buffer_span.data(), static_cast<uint32_t>(buffer_span.size()),
+-      &stream_info);
++      vpx_codec_vp8_dx(), buffer_span.data(),
++      static_cast<uint32_t>(buffer_span.size()), &stream_info);
+   *is_key_frame = (status == VPX_CODEC_OK) && stream_info.is_kf;
+ #endif
+ }
+diff --git third_party/libvpx/BUILD.gn third_party/libvpx/BUILD.gn
+index 1261a840fda18b0db3b0ad25d5b2724763fe9cb5..a6d0f8ffd6dbf22da3dd772500f4f61113595f8e 100644
+--- third_party/libvpx/BUILD.gn
++++ third_party/libvpx/BUILD.gn
+@@ -9,6 +9,11 @@ import("//third_party/libvpx/libvpx_srcs.gni")
+ import("//third_party/libvpx/libvpx_test_srcs.gni")
+ import("//third_party/nasm/nasm_assemble.gni")
+ 
++# Discord: no VP9. No VP9 encoder, and VP9 decodes only through a
++# platform decoder, so libvpx is built from its VP8 and shared sources only.
++# Anything left that calls libvpx's VP9 interfaces then fails to link.
++libvpx_no_vp9 = [ "//third_party/libvpx/source/libvpx/vp9/*" ]
++
+ # Sets the architecture name for building libvpx.
+ if (current_cpu == "x86") {
+   cpu_arch_full = "ia32"
+@@ -140,9 +145,9 @@ executable("decode_encode_profile_test") {
+ if (current_cpu == "x86" || (current_cpu == "x64" && !is_msan)) {
+   nasm_assemble("libvpx_asm") {
+     if (current_cpu == "x86") {
+-      sources = libvpx_srcs_x86_assembly
++      sources = filter_exclude(libvpx_srcs_x86_assembly, libvpx_no_vp9)
+     } else if (current_cpu == "x64") {
+-      sources = libvpx_srcs_x86_64_assembly
++      sources = filter_exclude(libvpx_srcs_x86_64_assembly, libvpx_no_vp9)
+     }
+     inputs = [
+       "$platform_include_dir/vpx_config.asm",
+@@ -175,9 +180,9 @@ if (current_cpu == "x86" || (current_cpu == "x64" && !is_msan)) {
+       cflags = [ "-mmmx" ]
+     }
+     if (current_cpu == "x86") {
+-      sources = libvpx_srcs_x86_mmx
++      sources = filter_exclude(libvpx_srcs_x86_mmx, libvpx_no_vp9)
+     } else if (current_cpu == "x64") {
+-      sources = libvpx_srcs_x86_64_mmx
++      sources = filter_exclude(libvpx_srcs_x86_64_mmx, libvpx_no_vp9)
+     }
+     deps = [ ":libvpx_headers" ]
+   }
+@@ -190,9 +195,9 @@ if (current_cpu == "x86" || (current_cpu == "x64" && !is_msan)) {
+       cflags = [ "-msse2" ]
+     }
+     if (current_cpu == "x86") {
+-      sources = libvpx_srcs_x86_sse2
++      sources = filter_exclude(libvpx_srcs_x86_sse2, libvpx_no_vp9)
+     } else if (current_cpu == "x64") {
+-      sources = libvpx_srcs_x86_64_sse2
++      sources = filter_exclude(libvpx_srcs_x86_64_sse2, libvpx_no_vp9)
+     }
+     deps = [ ":libvpx_headers" ]
+   }
+@@ -205,9 +210,9 @@ if (current_cpu == "x86" || (current_cpu == "x64" && !is_msan)) {
+       cflags = [ "-mssse3" ]
+     }
+     if (current_cpu == "x86") {
+-      sources = libvpx_srcs_x86_ssse3
++      sources = filter_exclude(libvpx_srcs_x86_ssse3, libvpx_no_vp9)
+     } else if (current_cpu == "x64") {
+-      sources = libvpx_srcs_x86_64_ssse3
++      sources = filter_exclude(libvpx_srcs_x86_64_ssse3, libvpx_no_vp9)
+     }
+     deps = [ ":libvpx_headers" ]
+   }
+@@ -220,9 +225,9 @@ if (current_cpu == "x86" || (current_cpu == "x64" && !is_msan)) {
+       cflags = [ "-msse4.1" ]
+     }
+     if (current_cpu == "x86") {
+-      sources = libvpx_srcs_x86_sse4_1
++      sources = filter_exclude(libvpx_srcs_x86_sse4_1, libvpx_no_vp9)
+     } else if (current_cpu == "x64") {
+-      sources = libvpx_srcs_x86_64_sse4_1
++      sources = filter_exclude(libvpx_srcs_x86_64_sse4_1, libvpx_no_vp9)
+     }
+     deps = [ ":libvpx_headers" ]
+   }
+@@ -237,9 +242,9 @@ if (current_cpu == "x86" || (current_cpu == "x64" && !is_msan)) {
+       cflags = [ "-mavx" ]
+     }
+     if (current_cpu == "x86") {
+-      sources = libvpx_srcs_x86_avx
++      sources = filter_exclude(libvpx_srcs_x86_avx, libvpx_no_vp9)
+     } else if (current_cpu == "x64") {
+-      sources = libvpx_srcs_x86_64_avx
++      sources = filter_exclude(libvpx_srcs_x86_64_avx, libvpx_no_vp9)
+     }
+     deps = [ ":libvpx_headers" ]
+   }
+@@ -254,9 +259,9 @@ if (current_cpu == "x86" || (current_cpu == "x64" && !is_msan)) {
+       cflags = [ "-mavx2" ]
+     }
+     if (current_cpu == "x86") {
+-      sources = libvpx_srcs_x86_avx2
++      sources = filter_exclude(libvpx_srcs_x86_avx2, libvpx_no_vp9)
+     } else if (current_cpu == "x64") {
+-      sources = libvpx_srcs_x86_64_avx2
++      sources = filter_exclude(libvpx_srcs_x86_64_avx2, libvpx_no_vp9)
+     }
+     deps = [ ":libvpx_headers" ]
+   }
+@@ -279,9 +284,9 @@ if (current_cpu == "x86" || (current_cpu == "x64" && !is_msan)) {
+       ]
+     }
+     if (current_cpu == "x86") {
+-      sources = libvpx_srcs_x86_avx512
++      sources = filter_exclude(libvpx_srcs_x86_avx512, libvpx_no_vp9)
+     } else if (current_cpu == "x64") {
+-      sources = libvpx_srcs_x86_64_avx512
++      sources = filter_exclude(libvpx_srcs_x86_64_avx512, libvpx_no_vp9)
+     }
+     deps = [ ":libvpx_headers" ]
+   }
+@@ -293,7 +298,7 @@ if (current_cpu == "loong64") {
+     configs += [ "//build/config/compiler:no_chromium_code" ]
+     configs += [ ":libvpx_config" ]
+     cflags = [ "-mlsx" ]
+-    sources = libvpx_srcs_loongarch_lsx
++    sources = filter_exclude(libvpx_srcs_loongarch_lsx, libvpx_no_vp9)
+   }
+ }
+ 
+@@ -308,14 +313,14 @@ if (current_cpu == "arm" || current_cpu == "arm64" || current_cpu == "arm64e") {
+       cflags = [ "-mfpu=neon" ]
+     }
+     if (cpu_arch_full == "arm-neon") {
+-      sources = libvpx_srcs_arm_neon_neon
++      sources = filter_exclude(libvpx_srcs_arm_neon_neon, libvpx_no_vp9)
+     } else if (cpu_arch_full == "arm-neon-highbd") {
+       # TODO(thakis): ChromeOS no longer ships a 32-bit arm build, remove this.
+-      sources = libvpx_srcs_arm_neon_highbd_neon
++      sources = filter_exclude(libvpx_srcs_arm_neon_highbd_neon, libvpx_no_vp9)
+     } else if (cpu_arch_full == "arm64") {
+-      sources = libvpx_srcs_arm64_neon
++      sources = filter_exclude(libvpx_srcs_arm64_neon, libvpx_no_vp9)
+     } else if (cpu_arch_full == "arm64-highbd") {
+-      sources = libvpx_srcs_arm64_highbd_neon
++      sources = filter_exclude(libvpx_srcs_arm64_highbd_neon, libvpx_no_vp9)
+     }
+     deps = [ ":libvpx_headers" ]
+   }
+@@ -331,9 +336,10 @@ if (current_cpu == "arm64" || current_cpu == "arm64e") {
+       cflags = [ "-march=armv8.2-a+dotprod" ]
+     }
+     if (cpu_arch_full == "arm64") {
+-      sources = libvpx_srcs_arm64_neon_dotprod
++      sources = filter_exclude(libvpx_srcs_arm64_neon_dotprod, libvpx_no_vp9)
+     } else if (cpu_arch_full == "arm64-highbd") {
+-      sources = libvpx_srcs_arm64_highbd_neon_dotprod
++      sources =
++          filter_exclude(libvpx_srcs_arm64_highbd_neon_dotprod, libvpx_no_vp9)
+     }
+     deps = [ ":libvpx_headers" ]
+   }
+@@ -347,9 +353,10 @@ if (current_cpu == "arm64" || current_cpu == "arm64e") {
+       cflags = [ "-march=armv8.2-a+i8mm" ]
+     }
+     if (cpu_arch_full == "arm64") {
+-      sources = libvpx_srcs_arm64_neon_i8mm
++      sources = filter_exclude(libvpx_srcs_arm64_neon_i8mm, libvpx_no_vp9)
+     } else if (cpu_arch_full == "arm64-highbd") {
+-      sources = libvpx_srcs_arm64_highbd_neon_i8mm
++      sources =
++          filter_exclude(libvpx_srcs_arm64_highbd_neon_i8mm, libvpx_no_vp9)
+     }
+     deps = [ ":libvpx_headers" ]
+   }
+@@ -365,9 +372,9 @@ if (current_cpu == "arm64" || current_cpu == "arm64e") {
+       configs += [ ":libvpx_config" ]
+       cflags = [ "-march=armv8.2-a+dotprod+i8mm+sve" ]
+       if (cpu_arch_full == "arm64") {
+-        sources = libvpx_srcs_arm64_sve
++        sources = filter_exclude(libvpx_srcs_arm64_sve, libvpx_no_vp9)
+       } else if (cpu_arch_full == "arm64-highbd") {
+-        sources = libvpx_srcs_arm64_highbd_sve
++        sources = filter_exclude(libvpx_srcs_arm64_highbd_sve, libvpx_no_vp9)
+       }
+       deps = [ ":libvpx_headers" ]
+     }
+@@ -379,9 +386,9 @@ if (current_cpu == "arm64" || current_cpu == "arm64e") {
+       configs += [ ":libvpx_config" ]
+       cflags = [ "-march=armv9-a+sve2" ]
+       if (cpu_arch_full == "arm64") {
+-        sources = libvpx_srcs_arm64_sve2
++        sources = filter_exclude(libvpx_srcs_arm64_sve2, libvpx_no_vp9)
+       } else if (cpu_arch_full == "arm64-highbd") {
+-        sources = libvpx_srcs_arm64_highbd_sve2
++        sources = filter_exclude(libvpx_srcs_arm64_highbd_sve2, libvpx_no_vp9)
+       }
+       deps = [ ":libvpx_headers" ]
+     }
+@@ -482,34 +489,34 @@ static_library("libvpx") {
+   public_deps = [ ":libvpx_headers" ]
+ 
+   if (current_cpu == "x86") {
+-    sources = libvpx_srcs_x86
++    sources = filter_exclude(libvpx_srcs_x86, libvpx_no_vp9)
+   } else if (current_cpu == "x64") {
+     if (is_msan) {
+-      sources = libvpx_srcs_generic
++      sources = filter_exclude(libvpx_srcs_generic, libvpx_no_vp9)
+     } else {
+-      sources = libvpx_srcs_x86_64
++      sources = filter_exclude(libvpx_srcs_x86_64, libvpx_no_vp9)
+     }
+   } else if (current_cpu == "mipsel" || current_cpu == "mips64el") {
+-    sources = libvpx_srcs_mips
++    sources = filter_exclude(libvpx_srcs_mips, libvpx_no_vp9)
+   } else if (current_cpu == "arm") {
+     if (is_chromeos) {
+       # TODO(thakis): ChromeOS no longer ships a 32-bit arm build, remove this.
+-      sources = libvpx_srcs_arm_neon_highbd
++      sources = filter_exclude(libvpx_srcs_arm_neon_highbd, libvpx_no_vp9)
+     } else {
+-      sources = libvpx_srcs_arm_neon
++      sources = filter_exclude(libvpx_srcs_arm_neon, libvpx_no_vp9)
+     }
+   } else if (current_cpu == "arm64" || current_cpu == "arm64e") {
+     if (is_chromeos || is_win || is_mac || is_ios) {
+-      sources = libvpx_srcs_arm64_highbd
++      sources = filter_exclude(libvpx_srcs_arm64_highbd, libvpx_no_vp9)
+     } else {
+-      sources = libvpx_srcs_arm64
++      sources = filter_exclude(libvpx_srcs_arm64, libvpx_no_vp9)
+     }
+   } else if (current_cpu == "ppc64") {
+-    sources = libvpx_srcs_ppc64
++    sources = filter_exclude(libvpx_srcs_ppc64, libvpx_no_vp9)
+   } else if (current_cpu == "riscv64") {
+-    sources = libvpx_srcs_generic
++    sources = filter_exclude(libvpx_srcs_generic, libvpx_no_vp9)
+   } else if (current_cpu == "loong64") {
+-    sources = libvpx_srcs_loongarch
++    sources = filter_exclude(libvpx_srcs_loongarch, libvpx_no_vp9)
+   }
+ 
+   configs -= [ "//build/config/compiler:chromium_code" ]
+@@ -564,8 +571,6 @@ static_library("libvpxrc") {
+   sources = [
+     "//third_party/libvpx/source/libvpx/vp8/vp8_ratectrl_rtc.cc",
+     "//third_party/libvpx/source/libvpx/vp8/vp8_ratectrl_rtc.h",
+-    "//third_party/libvpx/source/libvpx/vp9/ratectrl_rtc.cc",
+-    "//third_party/libvpx/source/libvpx/vp9/ratectrl_rtc.h",
+     "//third_party/libvpx/source/libvpx/vpx/internal/vpx_ratectrl_rtc.h",
+   ]
+ 
