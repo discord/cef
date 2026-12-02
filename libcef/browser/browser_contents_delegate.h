@@ -11,6 +11,7 @@
 #include "base/callback_list.h"
 #include "base/observer_list.h"
 #include "cef/libcef/browser/frame_host_impl.h"
+#include "content/public/browser/media_player_id.h"
 #include "content/public/browser/web_contents_delegate.h"
 #include "content/public/browser/web_contents_observer.h"
 
@@ -162,6 +163,8 @@ class CefBrowserContentsDelegate : public content::WebContentsDelegate,
   void ResizeDueToAutoResize(content::WebContents* source,
                              const gfx::Size& new_size) override;
   void WebContentsDestroyed() override;
+  void MediaAudioTrackUnsupported(const content::MediaPlayerId& id,
+                                  const std::string& codec) override;
 
   // Accessors for state information. Changes will be signaled to
   // Observer::OnStateChanged.

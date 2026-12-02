@@ -19,6 +19,7 @@
 #include "content/browser/renderer_host/render_widget_host_impl.h"
 #include "content/public/browser/focused_node_details.h"
 #include "content/public/browser/keyboard_event_processing_result.h"
+#include "content/public/browser/media_player_id.h"
 #include "content/public/browser/navigation_entry.h"
 #include "content/public/browser/navigation_handle.h"
 #include "content/public/browser/page_navigator.h"
@@ -161,6 +162,22 @@ bool CefBrowserContentsDelegate::SetContentsBoundsEx(
     }
   }
   return false;
+}
+
+void CefBrowserContentsDelegate::MediaAudioTrackUnsupported(
+    const content::MediaPlayerId& id,
+    const std::string& codec) {
+  if (!CEF_API_IS_ADDED(15602)) {
+    return;
+  }
+  auto c = client();
+  auto handler = c ? c->GetDisplayHandler() : nullptr;
+  if (!handler) {
+    return;
+  }
+  if (auto frame = browser_info_->GetFrameForGlobalId(id.frame_routing_id)) {
+    handler->OnMediaAudioTrackUnsupported(browser(), frame.get(), codec);
+  }
 }
 
 void CefBrowserContentsDelegate::LoadingStateChanged(

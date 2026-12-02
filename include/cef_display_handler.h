@@ -203,6 +203,19 @@ class CefDisplayHandler : public virtual CefBaseRefCounted {
     return false;
   }
 #endif
+
+#if CEF_API_ADDED(15602)
+  ///
+  /// Called when a media element in |frame| plays without audio because no
+  /// decoder for its audio track is available, for example a video whose AAC
+  /// track has no system decoder to play it. |codec| names the track's codec,
+  /// such as "aac". Called at most once per media element load.
+  ///
+  /*--cef(added=15602)--*/
+  virtual void OnMediaAudioTrackUnsupported(CefRefPtr<CefBrowser> browser,
+                                            CefRefPtr<CefFrame> frame,
+                                            const CefString& codec) {}
+#endif
 };
 
 #endif  // CEF_INCLUDE_CEF_DISPLAY_HANDLER_H_

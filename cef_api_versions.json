@@ -190,8 +190,15 @@
       "mac": "053488a0597c9a46b3dc0d9180d97d3ec86fe408",
       "sandbox_compat": "3b66cadf26145637",
       "windows": "4568689c6ec906f4155c96d97fa5e1164690845a"
+    },
+    "15602": {
+      "comment": "Added December 02, 2026.",
+      "linux": "2712b6960750b2611bbef85aefa25e372a588f9f",
+      "mac": "722afd486e23316f9fa7e5a490bbe01301d5fc7a",
+      "sandbox_compat": "3b66cadf26145637",
+      "windows": "00531d78257e8ccf897e9bdb695299d05e694a02"
     }
   },
-  "last": "15601",
+  "last": "15602",
   "min": "13300"
 }

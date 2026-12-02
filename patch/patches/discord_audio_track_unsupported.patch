@@ -1,0 +1,360 @@
+diff --git content/browser/media/media_web_contents_observer.cc content/browser/media/media_web_contents_observer.cc
+index e45e369bd5c65fbc13ba16a51cfe7881c71f8ceb..8ac8e02e13e16652385d66e8c90fad97b6425ea7 100644
+--- content/browser/media/media_web_contents_observer.cc
++++ content/browser/media/media_web_contents_observer.cc
+@@ -12,6 +12,7 @@
+ #include "base/debug/dump_without_crashing.h"
+ #include "base/functional/bind.h"
+ #include "base/memory/raw_ptr.h"
++#include "base/strings/string_util.h"
+ #include "base/task/sequenced_task_runner.h"
+ #include "build/build_config.h"
+ #include "content/browser/browser_main_loop.h"
+@@ -688,6 +689,21 @@ void MediaWebContentsObserver::MediaPlayerObserverHostImpl::
+       ->OnVideoFrameAvailabilityChanged(media_player_id_, available);
+ }
+ 
++void MediaWebContentsObserver::MediaPlayerObserverHostImpl::
++    OnAudioTrackUnsupported(const std::string& codec) {
++  // A codec name from media::GetCodecName(), coming from the renderer.
++  constexpr size_t kMaxCodecNameLength = 32;
++  if (codec.empty() || codec.size() > kMaxCodecNameLength ||
++      !std::ranges::all_of(codec, [](char c) {
++        return base::IsAsciiLower(c) || base::IsAsciiDigit(c) || c == '-' ||
++               c == '_';
++      })) {
++    return;
++  }
++  media_web_contents_observer_->web_contents_impl()->MediaAudioTrackUnsupported(
++      media_player_id_, codec);
++}
++
+ bool MediaWebContentsObserver::IsMediaPlayerRemoteAvailable(
+     const MediaPlayerId& player_id) {
+   return media_player_remotes_.contains(player_id);
+diff --git content/browser/media/media_web_contents_observer.h content/browser/media/media_web_contents_observer.h
+index e6395d6e82b9cbb3f4067a81a6a3726be819e449..882be03e4e1fac8a9be457f2d5f245e9aeb8d08e 100644
+--- content/browser/media/media_web_contents_observer.h
++++ content/browser/media/media_web_contents_observer.h
+@@ -260,6 +260,7 @@ class CONTENT_EXPORT MediaWebContentsObserver
+     void OnVideoVisibilityChanged(bool meets_visibility_threshold) override;
+     void NotifyAudioStreamMonitorIfNeeded();
+     void OnVideoFrameAvailabilityChanged(bool available) override;
++    void OnAudioTrackUnsupported(const std::string& codec) override;
+ 
+    private:
+     PlayerInfo* GetPlayerInfo();
+diff --git content/browser/web_contents/web_contents_impl.cc content/browser/web_contents/web_contents_impl.cc
+index 79c1675a257406fecaf260be0044687c86374294..777328dac219fde932991b6019ee8c4f11c9c1e8 100644
+--- content/browser/web_contents/web_contents_impl.cc
++++ content/browser/web_contents/web_contents_impl.cc
+@@ -12548,6 +12548,14 @@ void WebContentsImpl::MediaResized(const gfx::Size& size,
+   observers_.NotifyObservers(&WebContentsObserver::MediaResized, size, id);
+ }
+ 
++void WebContentsImpl::MediaAudioTrackUnsupported(const MediaPlayerId& id,
++                                                 const std::string& codec) {
++  OPTIONAL_TRACE_EVENT0("content",
++                        "WebContentsImpl::MediaAudioTrackUnsupported");
++  observers_.NotifyObservers(&WebContentsObserver::MediaAudioTrackUnsupported,
++                             id, codec);
++}
++
+ void WebContentsImpl::MediaEffectivelyFullscreenChanged(bool is_fullscreen) {
+   OPTIONAL_TRACE_EVENT1("content",
+                         "WebContentsImpl::MediaEffectivelyFullscreenChanged",
+diff --git content/browser/web_contents/web_contents_impl.h content/browser/web_contents/web_contents_impl.h
+index f2cf75953725f3e1fe863eef752b876e4dbf696a..f660abd728241213a9fed8457e81a9f3f862ff14 100644
+--- content/browser/web_contents/web_contents_impl.h
++++ content/browser/web_contents/web_contents_impl.h
+@@ -1414,6 +1414,11 @@ class CONTENT_EXPORT WebContentsImpl
+   // This will be called before playback is started, check
+   // GetCurrentlyPlayingVideoCount if you need this when playback starts.
+   void MediaResized(const gfx::Size& size, const MediaPlayerId& id);
++
++  // Called when the player |id| plays without audio because nothing decodes
++  // its audio track's |codec| (a media::GetCodecName() name).
++  void MediaAudioTrackUnsupported(const MediaPlayerId& id,
++                                  const std::string& codec);
+   void MediaEffectivelyFullscreenChanged(bool is_fullscreen);
+ 
+   // Called by MediaWebContentsObserver when a buffer underflow occurs. See the
+diff --git content/public/browser/web_contents_observer.h content/public/browser/web_contents_observer.h
+index 57bfa2129f92b2896a3b72686e2d25952c97f67c..77b1ac52d1fd75df09a477c875a2156be0b8a59b 100644
+--- content/public/browser/web_contents_observer.h
++++ content/public/browser/web_contents_observer.h
+@@ -948,6 +948,12 @@ class CONTENT_EXPORT WebContentsObserver : public base::CheckedObserver {
+                                     const MediaPlayerId& id) {}
+ 
+   virtual void MediaResized(const gfx::Size& size, const MediaPlayerId& id) {}
++
++  // Invoked when the player |id| plays without audio because nothing decodes
++  // its audio track. |codec| names the track's codec, as
++  // media::GetCodecName() does ("aac").
++  virtual void MediaAudioTrackUnsupported(const MediaPlayerId& id,
++                                          const std::string& codec) {}
+   // Invoked when media enters or exits fullscreen. We must use a heuristic
+   // to determine this as it is not trivial for media with custom controls.
+   // There is a slight delay between media entering or exiting fullscreen
+diff --git media/base/demuxer.cc media/base/demuxer.cc
+index 2cb28712161daebec18dc49ff2f0483cd6b24bfc..e5b28b0ee29be3682492112d6f258dcaf6cf166c 100644
+--- media/base/demuxer.cc
++++ media/base/demuxer.cc
+@@ -16,4 +16,8 @@ Demuxer::~Demuxer() = default;
+ // Do nothing by default.
+ void Demuxer::DisableCanChangeType() {}
+ 
++AudioCodec Demuxer::GetUnsupportedAudioCodec() const {
++  return AudioCodec::kUnknown;
++}
++
+ }  // namespace media
+diff --git media/base/demuxer.h media/base/demuxer.h
+index e118c81293030003b6b0e795ef69181a3b417ac5..8a158c64348a82596dbe9248c10d0b6f9da3d6c0 100644
+--- media/base/demuxer.h
++++ media/base/demuxer.h
+@@ -12,6 +12,7 @@
+ #include <vector>
+ 
+ #include "base/time/time.h"
++#include "media/base/audio_codecs.h"
+ #include "media/base/container_names.h"
+ #include "media/base/demuxer_stream.h"
+ #include "media/base/eme_constants.h"
+@@ -181,6 +182,10 @@ class MEDIA_EXPORT Demuxer : public MediaResource {
+ 
+   // Allow canChangeType to be disabled.
+   virtual void DisableCanChangeType();
++
++  // The codec of an audio track skipped because nothing here decodes it, when
++  // no audio track is left to play; AudioCodec::kUnknown otherwise.
++  virtual AudioCodec GetUnsupportedAudioCodec() const;
+ };
+ 
+ }  // namespace media
+diff --git media/base/pipeline_impl.cc media/base/pipeline_impl.cc
+index 2195d4c847dc18bb42be2a7dd19912cc5d3d9f47..c98f12b8538fbb4408760c43a6881e938092a415 100644
+--- media/base/pipeline_impl.cc
++++ media/base/pipeline_impl.cc
+@@ -1311,6 +1311,10 @@ void PipelineImpl::RendererWrapper::ReportMetadata(StartType start_type) {
+     }
+   }
+ 
++  if (!metadata.has_audio) {
++    metadata.unsupported_audio_codec = demuxer_->GetUnsupportedAudioCodec();
++  }
++
+   main_task_runner_->PostTask(
+       FROM_HERE,
+       base::BindOnce(&PipelineImpl::OnMetadata, weak_pipeline_, metadata));
+diff --git media/base/pipeline_metadata.h media/base/pipeline_metadata.h
+index b652be6bd981161a6458f50d834ec5f5adf3a2df..b5f993d9f907a51c56860cb478730cc69485acd7 100644
+--- media/base/pipeline_metadata.h
++++ media/base/pipeline_metadata.h
+@@ -6,6 +6,7 @@
+ #define MEDIA_BASE_PIPELINE_METADATA_H_
+ 
+ #include "base/time/time.h"
++#include "media/base/audio_codecs.h"
+ #include "media/base/audio_decoder_config.h"
+ #include "media/base/video_decoder_config.h"
+ #include "media/base/video_transformation.h"
+@@ -31,6 +32,9 @@ struct MEDIA_EXPORT PipelineMetadata {
+   gfx::Size natural_size;  // Rotated according to
+                            // |video_decoder_config|.video_rotation().
+   base::Time timeline_offset;
++  // An audio track left out because nothing decodes its codec, when no audio
++  // track plays (see Demuxer::GetUnsupportedAudioCodec()).
++  AudioCodec unsupported_audio_codec = AudioCodec::kUnknown;
+ };
+ 
+ }  // namespace media
+diff --git media/filters/ffmpeg_demuxer.cc media/filters/ffmpeg_demuxer.cc
+index f9e132f98b0f62baadad2520a5dd476d84b60bb2..283d5f099962451f217ad0685398e2a7dba7e47a 100644
+--- media/filters/ffmpeg_demuxer.cc
++++ media/filters/ffmpeg_demuxer.cc
+@@ -1203,6 +1203,11 @@ FFmpegDemuxer::GetContainerForMetrics() const {
+   return container();
+ }
+ 
++AudioCodec FFmpegDemuxer::GetUnsupportedAudioCodec() const {
++  DCHECK(task_runner_->RunsTasksInCurrentSequence());
++  return unsupported_audio_codec_;
++}
++
+ void FFmpegDemuxer::OnEncryptedMediaInitData(
+     EmeInitDataType init_data_type,
+     const std::string& encryption_key_id) {
+@@ -1398,6 +1403,7 @@ void FFmpegDemuxer::OnFindStreamInfoDone(int result) {
+   base::TimeDelta max_duration;
+   int supported_audio_track_count = 0;
+   int supported_video_track_count = 0;
++  AudioCodec skipped_audio_codec = AudioCodec::kUnknown;
+   bool has_opus_or_vorbis_audio = false;
+   const base::span<AVStream*> stream_span =
+       AVFormatContextToSpan(format_context);
+@@ -1470,6 +1476,9 @@ void FFmpegDemuxer::OnFindStreamInfoDone(int result) {
+         MEDIA_LOG(INFO, media_log_)
+             << GetDisplayName()
+             << ": skipping invalid or unsupported audio track";
++        if (skipped_audio_codec == AudioCodec::kUnknown) {
++          skipped_audio_codec = CodecIDToAudioCodec(codec_id);
++        }
+       } else if (codec_type == AVMEDIA_TYPE_VIDEO) {
+         MEDIA_LOG(INFO, media_log_)
+             << GetDisplayName()
+@@ -1595,6 +1604,10 @@ void FFmpegDemuxer::OnFindStreamInfoDone(int result) {
+     max_duration = kInfiniteDuration;
+   }
+ 
++  unsupported_audio_codec_ = supported_audio_track_count
++                                 ? AudioCodec::kUnknown
++                                 : skipped_audio_codec;
++
+   // Chained ogg is only allowed on single track audio only opus/vorbis media.
+   const bool needs_chained_ogg_fixup =
+       glue_->container() ==
+diff --git media/filters/ffmpeg_demuxer.h media/filters/ffmpeg_demuxer.h
+index f2586f54de7f7c1eb6b4bfa2247536d84a91f458..50c4d1b404687ab64be0240c4b881ec8ad6a12b2 100644
+--- media/filters/ffmpeg_demuxer.h
++++ media/filters/ffmpeg_demuxer.h
+@@ -233,6 +233,7 @@ class MEDIA_EXPORT FFmpegDemuxer : public Demuxer {
+   int64_t GetMemoryUsage() const override;
+   std::optional<container_names::MediaContainerName> GetContainerForMetrics()
+       const override;
++  AudioCodec GetUnsupportedAudioCodec() const override;
+ 
+   // Calls |encrypted_media_init_data_cb_| with the initialization data
+   // encountered in the file.
+@@ -431,6 +432,9 @@ class MEDIA_EXPORT FFmpegDemuxer : public Demuxer {
+ 
+   const bool is_local_file_;
+ 
++  // See GetUnsupportedAudioCodec().
++  AudioCodec unsupported_audio_codec_ = AudioCodec::kUnknown;
++
+   // NOTE: Weak pointers must be invalidated before all other member variables.
+   base::WeakPtr<FFmpegDemuxer> weak_this_;
+   base::WeakPtrFactory<FFmpegDemuxer> cancel_pending_seek_factory_{this};
+diff --git media/mojo/mojom/media_player.mojom media/mojo/mojom/media_player.mojom
+index 8dcfa93038d2abd4a6f930b99e8c25ebbca07c75..1b904b64af0320ac0475f3cf4f190fbcba4e8bee 100644
+--- media/mojo/mojom/media_player.mojom
++++ media/mojo/mojom/media_player.mojom
+@@ -135,6 +135,10 @@ interface MediaPlayerObserver {
+ 
+   // Notifies the browser process of save video frame's availability.
+   OnVideoFrameAvailabilityChanged(bool available);
++
++  // Notifies that the media plays without audio because nothing decodes its
++  // audio track. |codec| is the codec's name (media::GetCodecName()).
++  OnAudioTrackUnsupported(string codec);
+ };
+ 
+ // Implemented by MediaWebContentsObserver::MediaPlayerHostImpl in the browser
+diff --git third_party/blink/renderer/core/html/media/html_media_element.cc third_party/blink/renderer/core/html/media/html_media_element.cc
+index 89585ca9641125689285cc431c57451292344ca6..c9698a85f83adea2db9f02856135f8459a3522cc 100644
+--- third_party/blink/renderer/core/html/media/html_media_element.cc
++++ third_party/blink/renderer/core/html/media/html_media_element.cc
+@@ -5214,6 +5214,12 @@ void HTMLMediaElement::DidMediaMetadataChange(
+   OnRemotePlaybackMetadataChange();
+ }
+ 
++void HTMLMediaElement::DidSkipUnsupportedAudioTrack(const String& codec) {
++  for (auto& observer : media_player_observer_remote_set_->Value()) {
++    observer->OnAudioTrackUnsupported(codec);
++  }
++}
++
+ void HTMLMediaElement::DidPlayerMediaPositionStateChange(
+     double playback_rate,
+     base::TimeDelta duration,
+diff --git third_party/blink/renderer/core/html/media/html_media_element.h third_party/blink/renderer/core/html/media/html_media_element.h
+index 7483ba1945a65e2e98a74d8c3d0154631a6075d0..cbc49927347aa6e2a332b59a2297907f3226c1b5 100644
+--- third_party/blink/renderer/core/html/media/html_media_element.h
++++ third_party/blink/renderer/core/html/media/html_media_element.h
+@@ -645,6 +645,7 @@ class CORE_EXPORT HTMLMediaElement
+                               media::VideoCodec video_codec,
+                               media::MediaContentType media_content_type,
+                               bool is_encrypted_media) override;
++  void DidSkipUnsupportedAudioTrack(const String& codec) override;
+   void DidPlayerMediaPositionStateChange(double playback_rate,
+                                          base::TimeDelta duration,
+                                          base::TimeDelta position,
+diff --git third_party/blink/renderer/core/html/media/html_media_element_test.cc third_party/blink/renderer/core/html/media/html_media_element_test.cc
+index a131365aacc9863426c786650ef62d5e260a2dab..ed9625aadb1c7648112dc3639654a406f083864b 100644
+--- third_party/blink/renderer/core/html/media/html_media_element_test.cc
++++ third_party/blink/renderer/core/html/media/html_media_element_test.cc
+@@ -313,6 +313,8 @@ class TestMediaPlayerObserver final
+     }
+   }
+ 
++  void OnAudioTrackUnsupported(const String& codec) override {}
++
+   void WaitForVideoFrameAvailability() {
+     if (received_video_frame_availability_.has_value()) {
+       return;
+diff --git third_party/blink/renderer/platform/media/media_player_client.h third_party/blink/renderer/platform/media/media_player_client.h
+index 8e7f39926a125067eff2bdef9dfe28a17491f72a..c52562e0b2ec16e6f298f091e1851b214b2753bb 100644
+--- third_party/blink/renderer/platform/media/media_player_client.h
++++ third_party/blink/renderer/platform/media/media_player_client.h
+@@ -38,6 +38,7 @@
+ #include "third_party/blink/public/platform/web_media_player.h"
+ #include "third_party/blink/public/platform/web_media_player_client.h"
+ #include "third_party/blink/renderer/platform/platform_export.h"
++#include "third_party/blink/renderer/platform/wtf/text/wtf_string.h"
+ #include "ui/gfx/color_space.h"
+ 
+ namespace cc {
+@@ -168,6 +169,11 @@ class PLATFORM_EXPORT MediaPlayerClient : public WebMediaPlayerClient,
+       media::MediaContentType media_content_type,
+       bool is_encrypted_media) = 0;
+ 
++  // Notify the client that the media plays without audio because nothing
++  // decodes its audio track, whose codec is named |codec|
++  // (media::GetCodecName()). Called at most once per player.
++  virtual void DidSkipUnsupportedAudioTrack(const String& codec) {}
++
+   // Notify the client that the playback position has changed.
+   virtual void DidPlayerMediaPositionStateChange(double playback_rate,
+                                                  base::TimeDelta duration,
+diff --git third_party/blink/renderer/platform/media/web_media_player_impl.cc third_party/blink/renderer/platform/media/web_media_player_impl.cc
+index 6c67f58cf2a56161d92cba210ad32c72c7cd247c..5dce4927f1fb8d9294a36715808553cbd1d40606 100644
+--- third_party/blink/renderer/platform/media/web_media_player_impl.cc
++++ third_party/blink/renderer/platform/media/web_media_player_impl.cc
+@@ -38,6 +38,7 @@
+ #include "build/build_config.h"
+ #include "components/viz/common/gpu/raster_context_provider.h"
+ #include "media/audio/null_audio_sink.h"
++#include "media/base/audio_codecs.h"
+ #include "media/base/audio_renderer_sink.h"
+ #include "media/base/cdm_context.h"
+ #include "media/base/demuxer.h"
+@@ -2169,6 +2170,14 @@ void WebMediaPlayerImpl::OnMetadata(const media::PipelineMetadata& metadata) {
+   delegate_has_audio_ = HasUnmutedAudio();
+   DidMediaMetadataChange();
+ 
++  if (!HasAudio() &&
++      metadata.unsupported_audio_codec != media::AudioCodec::kUnknown &&
++      !reported_unsupported_audio_) {
++    reported_unsupported_audio_ = true;
++    client_->DidSkipUnsupportedAudioTrack(String::FromUtf8(
++        media::GetCodecName(metadata.unsupported_audio_codec)));
++  }
++
+   // It could happen that the demuxer successfully completed initialization
+   // (implying it had determined media metadata), but then removed all audio and
+   // video streams and the ability to demux any A/V before `metadata` was
+diff --git third_party/blink/renderer/platform/media/web_media_player_impl.h third_party/blink/renderer/platform/media/web_media_player_impl.h
+index e870a7901be401eea5afe1fd56673ac2278444d8..ddd918a92ff852447e21bda2c76a80ee2e9de015 100644
+--- third_party/blink/renderer/platform/media/web_media_player_impl.h
++++ third_party/blink/renderer/platform/media/web_media_player_impl.h
+@@ -862,6 +862,9 @@ class PLATFORM_EXPORT WebMediaPlayerImpl
+   DelegateState delegate_state_ = DelegateState::GONE;
+   bool delegate_has_audio_ = false;
+ 
++  // Whether the client was told the audio track was skipped.
++  bool reported_unsupported_audio_ = false;
++
+   const int player_id_;
+ 
+   WebMediaPlayerBuilder::DeferLoadCB defer_load_cb_;
