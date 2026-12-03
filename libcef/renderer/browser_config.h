@@ -16,6 +16,9 @@ struct BrowserConfig {
   bool print_preview_enabled;
   bool move_pip_enabled;
   bool allow_pip_without_user_activation;
+  // Pages in the main frame get window.createDiscordStream()
+  // (CefBrowserSettings.video_streams).
+  bool video_streams;
 };
 
 }  // namespace cef

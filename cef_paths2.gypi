@@ -62,6 +62,7 @@
       'include/internal/cef_types_geometry.h',
       'include/internal/cef_types_osr.h',
       'include/internal/cef_types_runtime.h',
+      'include/internal/cef_types_video_stream.h',
     ],
     'includes_capi': [
       'include/capi/cef_base_capi.h',
@@ -664,6 +665,7 @@
       'tests/ceftests/v8_unittest.cc',
       'tests/ceftests/values_unittest.cc',
       'tests/ceftests/version_unittest.cc',
+      'tests/ceftests/video_stream_unittest.cc',
       'tests/ceftests/views/browser_view_unittest.cc',
       'tests/ceftests/views/button_unittest.cc',
       'tests/ceftests/views/panel_unittest.cc',

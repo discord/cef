@@ -740,6 +740,16 @@ typedef struct _cef_browser_settings_t {
   ///
   cef_state_t chrome_zoom_bubble;
 
+#if CEF_API_ADDED(15601)
+  ///
+  /// Controls whether the main frame's pages get window.createDiscordStream(),
+  /// which returns a MediaStream fed by CefVideoStreamDeliverTexture() and
+  /// CefVideoStreamDeliverI420Frame(). Disabled by default. Enable it only for
+  /// browsers that load trusted content.
+  ///
+  cef_state_t video_streams;
+#endif
+
 #if CEF_API_ADDED(CEF_EXPERIMENTAL)
   ///
   /// Controls whether CDP accessibility tree serialization collapses off-screen

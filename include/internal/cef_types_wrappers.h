@@ -37,6 +37,7 @@
 #include "include/internal/cef_string.h"
 #include "include/internal/cef_string_list.h"
 #include "include/internal/cef_types.h"
+#include "include/internal/cef_types_video_stream.h"
 
 ///
 /// Template class that provides common functionality for complex CEF structure
@@ -599,6 +600,11 @@ struct CefBrowserSettingsTraits {
 
     target->chrome_status_bubble = src->chrome_status_bubble;
     target->chrome_zoom_bubble = src->chrome_zoom_bubble;
+#if CEF_API_ADDED(15601)
+    if (CEF_MEMBER_EXISTS(src, video_streams)) {
+      target->video_streams = src->video_streams;
+    }
+#endif
 #if CEF_API_ADDED(CEF_EXPERIMENTAL)
     if (CEF_MEMBER_EXISTS(src, ax_viewport_collapse)) {
       target->ax_viewport_collapse = src->ax_viewport_collapse;
@@ -804,6 +810,19 @@ using CefMediaSinkDeviceInfo = CefStructBase<CefMediaSinkDeviceInfoTraits>;
 ///
 using CefAcceleratedPaintInfo =
     CefStructBaseSimple<cef_accelerated_paint_info_t>;
+
+#if CEF_API_ADDED(15601)
+///
+/// Class representing a GPU texture delivered to a video stream.
+///
+using CefVideoStreamTexture = CefStructBaseSimple<cef_video_stream_texture_t>;
+
+///
+/// Class representing an I420 frame in memory delivered to a video stream.
+///
+using CefVideoStreamI420Frame =
+    CefStructBaseSimple<cef_video_stream_i420_frame_t>;
+#endif
 
 struct CefTaskInfoTraits {
   using struct_type = cef_task_info_t;

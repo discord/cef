@@ -307,7 +307,8 @@ CefRefPtr<CefBrowserImpl> CefRenderManager::MaybeCreateBrowser(
     config = cef::BrowserConfig{
         params->config->is_windowless, params->config->print_preview_enabled,
         params->config->move_pip_enabled,
-        params->config->allow_pip_without_user_activation};
+        params->config->allow_pip_without_user_activation,
+        params->config->video_streams};
   }
 
   if (params->is_excluded || params->browser_id < 0) {

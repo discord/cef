@@ -382,6 +382,10 @@ class CefBrowserPlatformDelegate {
   // Not owned by this object.
   raw_ptr<content::WebContents> web_contents_ = nullptr;
   raw_ptr<CefBrowserHostBase> browser_ = nullptr;
+
+ private:
+  // CefBrowserSettings.video_streams, set by Create().
+  bool video_streams_enabled_ = false;
 };
 
 #endif  // CEF_LIBCEF_BROWSER_BROWSER_PLATFORM_DELEGATE_H_

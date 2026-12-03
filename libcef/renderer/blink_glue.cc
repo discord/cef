@@ -15,6 +15,7 @@
 #include "third_party/blink/public/web/web_node.h"
 #include "third_party/blink/public/web/web_view.h"
 #include "third_party/blink/public/web/web_view_client.h"
+#include "third_party/blink/public/web/modules/mediastream/media_stream_video_source.h"
 #include "third_party/blink/renderer/bindings/core/v8/sanitize_script_errors.h"
 #include "third_party/blink/renderer/bindings/core/v8/script_evaluation_result.h"
 #include "third_party/blink/renderer/bindings/core/v8/v8_binding_for_core.h"
@@ -32,6 +33,12 @@
 #include "third_party/blink/renderer/core/loader/frame_load_request.h"
 #include "third_party/blink/renderer/core/page/page.h"
 #include "third_party/blink/renderer/core/script/classic_script.h"
+#include "third_party/blink/renderer/modules/mediastream/media_stream.h"
+#include "third_party/blink/renderer/modules/mediastream/media_stream_video_track.h"
+#include "third_party/blink/renderer/platform/bindings/script_state.h"
+#include "third_party/blink/renderer/platform/mediastream/media_stream_descriptor.h"
+#include "third_party/blink/renderer/platform/mediastream/media_stream_source.h"
+#include "third_party/blink/renderer/platform/wtf/uuid.h"
 #include "third_party/blink/renderer/platform/bindings/script_forbidden_scope.h"
 #include "third_party/blink/renderer/platform/bindings/v8_binding.h"
 #include "third_party/blink/renderer/platform/loader/fetch/resource_response.h"
@@ -316,6 +323,41 @@ void StartNavigation(blink::WebLocalFrame* frame,
   blink::To<blink::LocalFrame>(core_frame)
       ->Loader()
       .StartNavigation(frame_load_request, blink::WebFrameLoadType::kStandard);
+}
+
+// Builds the stream as Blink does for a remote WebRTC track: a source that
+// owns |source|, one video track on it, and a MediaStream around that track.
+v8::Local<v8::Value> CreateVideoMediaStream(
+    v8::Local<v8::Context> context,
+    std::unique_ptr<blink::MediaStreamVideoSource> source) {
+  blink::ExecutionContext* execution_context =
+      blink::ExecutionContext::From(context);
+  if (!execution_context || execution_context->IsContextDestroyed()) {
+    return {};
+  }
+
+  blink::MediaStreamVideoSource* platform_source = source.get();
+  const blink::String id = blink::CreateCanonicalUuidString();
+  auto* stream_source = blink::MakeGarbageCollected<blink::MediaStreamSource>(
+      id, blink::MediaStreamSource::kTypeVideo, id, /*remote=*/false,
+      std::move(source));
+  blink::MediaStreamSource::Capabilities capabilities;
+  capabilities.device_id = id;
+  stream_source->SetCapabilities(capabilities);
+
+  blink::MediaStreamComponent* track =
+      blink::MediaStreamVideoTrack::CreateVideoTrack(
+          platform_source,
+          blink::MediaStreamVideoSource::ConstraintsOnceCallback(),
+          /*enabled=*/true);
+  blink::MediaStreamComponentVector video_components;
+  video_components.push_back(track);
+  auto* descriptor = blink::MakeGarbageCollected<blink::MediaStreamDescriptor>(
+      blink::MediaStreamComponentVector(), video_components);
+  blink::MediaStream* stream =
+      blink::MediaStream::Create(execution_context, descriptor);
+  return stream->ToV8(
+      blink::ScriptState::From(v8::Isolate::GetCurrent(), context));
 }
 
 }  // namespace blink_glue

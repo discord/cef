@@ -61,10 +61,7 @@ std::unique_ptr<CefBrowserPlatformDelegateOsr> CreateOSRDelegate(
 #endif
 }
 
-}  // namespace
-
-// static
-std::unique_ptr<CefBrowserPlatformDelegate> CefBrowserPlatformDelegate::Create(
+std::unique_ptr<CefBrowserPlatformDelegate> CreateDelegate(
     const CefBrowserCreateParams& create_params) {
   const bool is_windowless = create_params.IsWindowless();
   const SkColor background_color = CefContext::Get()->GetBackgroundColor(
@@ -123,4 +120,17 @@ std::unique_ptr<CefBrowserPlatformDelegate> CefBrowserPlatformDelegate::Create(
 
   DCHECK(false);
   return nullptr;
+}
+
+}  // namespace
+
+// static
+std::unique_ptr<CefBrowserPlatformDelegate> CefBrowserPlatformDelegate::Create(
+    const CefBrowserCreateParams& create_params) {
+  auto delegate = CreateDelegate(create_params);
+  if (delegate) {
+    delegate->video_streams_enabled_ =
+        create_params.settings.video_streams == STATE_ENABLED;
+  }
+  return delegate;
 }

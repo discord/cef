@@ -183,8 +183,15 @@
       "mac": "e01e9208f887490aa249d57f56761ab9c0c3f7ac",
       "sandbox_compat": "3b66cadf26145637",
       "windows": "8f211699a44daedd96ae2a89bbf3a8f2abc229f3"
+    },
+    "15601": {
+      "comment": "Added November 12, 2026.",
+      "linux": "bf2d5c05903431f362932f3653532a9515bf86d9",
+      "mac": "71fff3dfdcd33517c9dacf5c5a0661d67cfd6edf",
+      "sandbox_compat": "3b66cadf26145637",
+      "windows": "36718765343e175f67444fe0336e490fc31621a9"
     }
   },
-  "last": "15600",
+  "last": "15601",
   "min": "13300"
 }

@@ -576,7 +576,7 @@ bool CefBrowserPlatformDelegate::AllowPictureInPictureWithoutUserActivation()
 cef::BrowserConfig CefBrowserPlatformDelegate::GetBrowserConfig() const {
   return {IsWindowless(), IsPrintPreviewSupported(),
           IsMovePictureInPictureEnabled(),
-          AllowPictureInPictureWithoutUserActivation()};
+          AllowPictureInPictureWithoutUserActivation(), video_streams_enabled_};
 }
 
 // static

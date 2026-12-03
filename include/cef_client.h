@@ -58,6 +58,7 @@
 #include "include/cef_process_message.h"
 #include "include/cef_render_handler.h"
 #include "include/cef_request_handler.h"
+#include "include/cef_video_stream.h"
 
 ///
 /// Implement this interface to provide handler implementations.
@@ -198,6 +199,17 @@ class CefClient : public virtual CefBaseRefCounted {
                                         CefRefPtr<CefProcessMessage> message) {
     return false;
   }
+
+#if CEF_API_ADDED(15601)
+  ///
+  /// Return the handler that decides which documents may open video streams
+  /// (window.createDiscordStream). Without one, none may.
+  ///
+  /*--cef(added=15601)--*/
+  virtual CefRefPtr<CefVideoStreamHandler> GetVideoStreamHandler() {
+    return nullptr;
+  }
+#endif
 };
 
 #endif  // CEF_INCLUDE_CEF_CLIENT_H_

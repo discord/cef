@@ -7,6 +7,7 @@
 #include "cef/libcef/browser/browser_host_base.h"
 #include "cef/libcef/browser/browser_info_manager.h"
 #include "cef/libcef/browser/thread_util.h"
+#include "cef/libcef/browser/video_stream_impl.h"
 #include "cef/libcef/common/frame_util.h"
 #include "content/public/browser/render_frame_host.h"
 #include "content/public/browser/render_process_host.h"
@@ -37,6 +38,8 @@ void CefBrowserFrame::RegisterBrowserInterfaceBindersForFrame(
         // connection. See DocumentServiceBase for details.
         new CefBrowserFrame(frame_host, std::move(receiver));
       }));
+  // Per document, unlike BrowserFrame: see video_stream::BindProvider().
+  map->Add<cef::mojom::VideoStreamProvider>(&video_stream::BindProvider);
 }
 
 void CefBrowserFrame::SendMessage(const std::string& name,

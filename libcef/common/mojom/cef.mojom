@@ -4,8 +4,11 @@
 
 module cef.mojom;
 
+import "gpu/ipc/common/exported_shared_image.mojom";
+import "gpu/ipc/common/sync_token.mojom";
 import "mojo/public/mojom/base/shared_memory.mojom";
 import "mojo/public/mojom/base/string16.mojom";
+import "mojo/public/mojom/base/time.mojom";
 import "mojo/public/mojom/base/values.mojom";
 import "services/network/public/mojom/site_for_cookies.mojom";
 import "services/network/public/mojom/url_request.mojom";
@@ -84,6 +87,96 @@ interface RenderFrame {
   MoveOrResizeStarted();
 };
 
+// Pixel layout of a video stream frame on the GPU.
+enum VideoStreamFormat {
+  kBGRA,
+  kRGBA,
+  kNV12,
+  kP010,
+};
+
+// Color space of a video stream frame (cef_video_stream_color_space_t, with
+// the default already resolved).
+enum VideoStreamColorSpace {
+  kSRGB,
+  kRec709,
+  kRec601,
+  kJpeg,
+  kRec2020PQ,
+  kRec2020HLG,
+};
+
+// Clockwise rotation to display a video stream frame upright.
+enum VideoStreamRotation {
+  k0,
+  k90,
+  k180,
+  k270,
+};
+
+struct VideoStreamFrameInfo {
+  gfx.mojom.Size coded_size;
+  gfx.mojom.Rect visible_rect;
+  mojo_base.mojom.TimeDelta timestamp;
+  VideoStreamRotation rotation;
+  VideoStreamColorSpace color_space;
+};
+
+// A frame on the GPU. The renderer imports |shared_image| and reads it once
+// |sync_token| has passed, then returns |frame_id| with
+// VideoStreamHost.ReleaseFrame.
+struct VideoStreamGpuFrame {
+  uint64 frame_id;
+  VideoStreamFormat format;
+  gpu.mojom.ExportedSharedImage shared_image;
+  gpu.mojom.SyncToken sync_token;
+};
+
+// An I420 frame in memory: the Y, U and V planes at |y_offset|, |u_offset|
+// and |v_offset| in |region|.
+struct VideoStreamI420Frame {
+  mojo_base.mojom.ReadOnlySharedMemoryRegion region;
+  uint64 y_offset;
+  uint64 u_offset;
+  uint64 v_offset;
+  uint32 y_stride;
+  uint32 u_stride;
+  uint32 v_stride;
+};
+
+union VideoStreamFrameData {
+  VideoStreamGpuFrame gpu;
+  VideoStreamI420Frame i420;
+};
+
+// Implemented in the renderer: receives the frames of a video stream.
+interface VideoStreamClient {
+  OnFrame(VideoStreamFrameInfo info, VideoStreamFrameData data);
+};
+
+// Implemented in the browser: a page's subscription to a video stream.
+// Closing it ends the subscription and releases the page's frames.
+interface VideoStreamHost {
+  // The page no longer reads GPU frame |frame_id|; GPU commands that read it
+  // have finished once |release_sync_token| has passed.
+  ReleaseFrame(uint64 frame_id, gpu.mojom.SyncToken release_sync_token);
+};
+
+// Implemented in the browser, for window.createDiscordStream(). The renderer
+// binds it through the document's BrowserInterfaceBroker, so it belongs to
+// one document: the browser drops a request bound through a document's broker
+// once another document has committed in the frame, and closes the pipe when
+// its document goes. A request made before a navigation can't reach the next
+// document, and one made after it can't reach the previous one.
+interface VideoStreamProvider {
+  // Subscribes the document to the frames of video stream |stream_id|. Only
+  // the main frame of a browser with CefBrowserSettings.video_streams enabled
+  // may subscribe.
+  Open(string stream_id,
+       pending_remote<VideoStreamClient> client,
+       pending_receiver<VideoStreamHost> host);
+};
+
 // Interface for communicating with a frame in the browser process.
 interface BrowserFrame {
   // Send a message to the browser process.
@@ -119,6 +212,7 @@ struct NewBrowserConfig {
   bool print_preview_enabled;
   bool move_pip_enabled;
   bool allow_pip_without_user_activation;
+  bool video_streams;
 };
 
 struct NewBrowserInfo {

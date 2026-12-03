@@ -21,6 +21,8 @@
 #include "cef/libcef/renderer/dom_document_impl.h"
 #include "cef/libcef/renderer/render_frame_observer.h"
 #include "cef/libcef/renderer/v8_impl.h"
+#include "cef/libcef/renderer/video_stream_source.h"
+#include "content/public/common/isolated_world_ids.h"
 #include "content/public/renderer/render_frame.h"
 #include "third_party/blink/public/web/blink.h"
 #include "third_party/blink/public/web/web_document.h"
@@ -147,6 +149,14 @@ void CefRenderFrameObserver::DidCreateScriptContext(
   }
 
   CefRefPtr<CefFrameImpl> framePtr = browserPtr->GetWebFrameImpl(frame);
+
+  // Before the client's callback and the page's scripts, as Electron's
+  // preload installs it.
+  if (browserPtr->config().video_streams &&
+      world_id == content::ISOLATED_WORLD_ID_GLOBAL &&
+      frame->IsOutermostMainFrame()) {
+    video_stream::InstallCreateDiscordStream(context);
+  }
 
   if (handler) {
     v8::Isolate* isolate = v8::Isolate::GetCurrent();

@@ -596,6 +596,12 @@ _simpletypes = {
     'CefTouchHandleState': [
         'cef_touch_handle_state_t', 'CefTouchHandleState()'
     ],
+    'CefVideoStreamI420Frame': [
+        'cef_video_stream_i420_frame_t', 'CefVideoStreamI420Frame()'
+    ],
+    'CefVideoStreamTexture': [
+        'cef_video_stream_texture_t', 'CefVideoStreamTexture()'
+    ],
     'CefThreadId': ['cef_thread_id_t', 'TID_UI'],
     'CefTime': ['cef_time_t', 'CefTime()'],
     'CefWindowHandle': ['cef_window_handle_t', 'kNullWindowHandle'],

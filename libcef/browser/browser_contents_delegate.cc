@@ -10,6 +10,7 @@
 #include "cef/libcef/browser/browser_info_manager.h"
 #include "cef/libcef/browser/browser_platform_delegate.h"
 #include "cef/libcef/browser/native/cursor_util.h"
+#include "cef/libcef/browser/video_stream_impl.h"
 #include "cef/libcef/common/api_version_util.h"
 #include "cef/libcef/common/frame_util.h"
 #include "chrome/browser/picture_in_picture/picture_in_picture_window_manager.h"
@@ -372,6 +373,7 @@ void CefBrowserContentsDelegate::RenderFrameHostStateChanged(
     content::RenderFrameHost::LifecycleState old_state,
     content::RenderFrameHost::LifecycleState new_state) {
   browser_info_->FrameHostStateChanged(host, old_state, new_state);
+  video_stream::FrameHostStateChanged(host, old_state, new_state);
 }
 
 void CefBrowserContentsDelegate::RenderFrameDeleted(

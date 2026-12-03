@@ -17,6 +17,7 @@
 #include "v8/include/v8.h"
 
 namespace blink {
+class MediaStreamVideoSource;
 class WebElement;
 class WebLocalFrame;
 class WebNode;
@@ -121,6 +122,12 @@ BLINK_EXPORT bool HasPluginFrameOwner(blink::WebLocalFrame* frame);
 
 BLINK_EXPORT void StartNavigation(blink::WebLocalFrame* frame,
                                   const blink::WebURLRequest& request);
+
+// Returns a new MediaStream in |context| whose one video track gets its
+// frames from |source|, or an empty handle if |context| has no document.
+BLINK_EXPORT v8::Local<v8::Value> CreateVideoMediaStream(
+    v8::Local<v8::Context> context,
+    std::unique_ptr<blink::MediaStreamVideoSource> source);
 
 }  // namespace blink_glue
 
