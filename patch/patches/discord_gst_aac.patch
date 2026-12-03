@@ -1,0 +1,657 @@
+diff --git content/app/content_main_runner_impl.cc content/app/content_main_runner_impl.cc
+index 8bc29bcee71b4e2974b6ff6f1779b19b7420bab0..7a035e7193e9a7737c46b04822783af4fa98a44d 100644
+--- content/app/content_main_runner_impl.cc
++++ content/app/content_main_runner_impl.cc
+@@ -204,6 +204,10 @@
+ #if BUILDFLAG(ENABLE_FFMPEG_VIDEO_DECODERS)
+ #include "media/filters/ffmpeg_video_decoder.h"
+ #endif
++#if BUILDFLAG(IS_LINUX) && BUILDFLAG(ENABLE_FFMPEG) && \
++    BUILDFLAG(USE_PROPRIETARY_CODECS)
++#include "media/filters/gst_aac_preload.h"
++#endif
+ #endif
+ 
+ #if BUILDFLAG(IS_ANDROID)
+@@ -454,6 +458,23 @@ void PreSandboxInit() {
+   // Ensure access to the embedder's OpenH264 before the sandbox is turned on.
+   media::FFmpegVideoDecoder::PreloadOpenH264BeforeSandbox();
+ #endif
++#if BUILDFLAG(IS_LINUX) && BUILDFLAG(ENABLE_FFMPEG) && \
++    BUILDFLAG(USE_PROPRIETARY_CODECS)
++  {
++    // Load the embedder's GStreamer AAC plugin before the sandbox
++    // starts.
++    const base::CommandLine& command_line =
++        *base::CommandLine::ForCurrentProcess();
++    const std::string process_type =
++        command_line.GetSwitchValueASCII(switches::kProcessType);
++    if (process_type == switches::kRendererProcess ||
++        (process_type == switches::kZygoteProcess &&
++         !command_line.HasSwitch(
++             sandbox::policy::switches::kNoZygoteSandbox))) {
++      media::PreloadGstAacBeforeSandbox();
++    }
++  }
++#endif
+ 
+ #if BUILDFLAG(BUILD_TFLITE_WITH_XNNPACK)
+   // cpuinfo needs to parse /proc/cpuinfo, or its equivalent.
+diff --git content/browser/renderer_host/render_process_host_impl.cc content/browser/renderer_host/render_process_host_impl.cc
+index 34355a0b055b7995adf3c5fe8ee63a1ba84734d7..5a5d0be9562d79686db49c9f361f60c5915339fb 100644
+--- content/browser/renderer_host/render_process_host_impl.cc
++++ content/browser/renderer_host/render_process_host_impl.cc
+@@ -4046,11 +4046,13 @@ void RenderProcessHostImpl::PropagateBrowserCommandLineToRenderer(
+       switches::kOzonePlatform,
+ #endif
+ #if BUILDFLAG(IS_LINUX)
+-      // These switches name the OpenH264 library loaded before the sandbox
++      // These switches name the libraries loaded before the sandbox
+       // starts.
+       switches::kEnableLibOpenH264,
+       switches::kOpenH264LibraryPath,
+       switches::kOpenH264LibrarySha256,
++      switches::kGstAacPlugin,
++      switches::kGstAacElement,
+ #endif
+ #if defined(ENABLE_IPC_FUZZER)
+       switches::kIpcDumpDirectory,
+diff --git content/common/zygote/zygote_communication_linux.cc content/common/zygote/zygote_communication_linux.cc
+index a65274898e80041306b545b92d35244e0a2a0c57..5fc2e3f26897ba6c44e6258b12d89d4ae60a41ad 100644
+--- content/common/zygote/zygote_communication_linux.cc
++++ content/common/zygote/zygote_communication_linux.cc
+@@ -279,6 +279,11 @@ void ZygoteCommunication::Init(ZygoteLaunchCallback launcher) {
+       "enable-libopenh264",
+       "openh264-library-path",
+       "openh264-library-sha256",
++      // media::switches::kGstAacPlugin and kGstAacElement: the zygote loads
++      // the one named GStreamer plugin before its sandbox starts
++      // (media::PreloadGstAacBeforeSandbox).
++      "gst-aac-plugin",
++      "gst-aac-element",
+   };
+   cmd_line.CopySwitchesFrom(browser_command_line, kForwardSwitches);
+ 
+diff --git media/base/media_switches.cc media/base/media_switches.cc
+index 8873d32c863f9942d49691510875d19a74bef609..6b4bc17879eb21a245b0f98d1ceeee506e598e9d 100644
+--- media/base/media_switches.cc
++++ media/base/media_switches.cc
+@@ -327,6 +327,12 @@ const char kWaveOutBuffers[] = "waveout-buffers";
+ const char kEnableLibOpenH264[] = "enable-libopenh264";
+ const char kOpenH264LibraryPath[] = "openh264-library-path";
+ const char kOpenH264LibrarySha256[] = "openh264-library-sha256";
++
++// Decode AAC with the system's GStreamer: the plugin file at kGstAacPlugin and
++// its decoder element kGstAacElement (avdec_aac or fdkaacdec) are loaded
++// before the sandbox, and used if they decode a probe stream.
++const char kGstAacPlugin[] = "gst-aac-plugin";
++const char kGstAacElement[] = "gst-aac-element";
+ #endif  // BUILDFLAG(IS_LINUX)
+ 
+ #if BUILDFLAG(USE_CRAS)
+diff --git media/base/media_switches.h media/base/media_switches.h
+index 003bb6c55ede1bcaeefb7ee099a587d136162dea..0a366e24425dbf525a7ac467827dab558184b7dc 100644
+--- media/base/media_switches.h
++++ media/base/media_switches.h
+@@ -109,6 +109,8 @@ MEDIA_EXPORT extern const char kWaveOutBuffers[];
+ MEDIA_EXPORT extern const char kEnableLibOpenH264[];
+ MEDIA_EXPORT extern const char kOpenH264LibraryPath[];
+ MEDIA_EXPORT extern const char kOpenH264LibrarySha256[];
++MEDIA_EXPORT extern const char kGstAacPlugin[];
++MEDIA_EXPORT extern const char kGstAacElement[];
+ #endif  // BUILDFLAG(IS_LINUX)
+ 
+ #if BUILDFLAG(USE_CRAS)
+diff --git media/base/supported_types.cc media/base/supported_types.cc
+index cdc53b077f9447d1324397faa0bbf44e35833cfa..acae38ef6cdaa18739ce55f49437e5380645458b 100644
+--- media/base/supported_types.cc
++++ media/base/supported_types.cc
+@@ -69,6 +69,13 @@ SupplementalProfileCache<AudioType>* GetSupplementalDecoderAudioTypeCache() {
+   return cache.get();
+ }
+ 
++// Audio types a decoder in this process supports, which the platform decoders'
++// updates above don't replace.
++SupplementalProfileCache<AudioType>* GetInProcessDecoderAudioTypeCache() {
++  static base::NoDestructor<SupplementalProfileCache<AudioType>> cache;
++  return cache.get();
++}
++
+ SupplementalProfileCache<VideoCodecProfile>*
+ GetSupplementalEncoderVideoProfileCache() {
+   static base::NoDestructor<SupplementalProfileCache<VideoCodecProfile>> cache;
+@@ -282,9 +289,12 @@ bool IsDecoderAV1Supported(const VideoType& type) {
+ // is supported exactly when one has reported the profile through
+ // UpdateDefaultDecoderSupportedAudioTypes(): AudioToolbox on macOS. Where none
+ // reports AAC (Linux), AAC is unsupported, and a platform decoder added there
+-// turns it on by reporting its profiles once it has probed the system.
++// turns it on by reporting its profiles once it has probed the system: the
++// system's GStreamer AAC decoder on Linux, through
++// UpdateInProcessDecoderSupportedAudioTypes().
+ bool IsDecoderAACSupported(const AudioType& type) {
+-  return GetSupplementalDecoderAudioTypeCache()->IsProfileSupported(type);
++  return GetSupplementalDecoderAudioTypeCache()->IsProfileSupported(type) ||
++         GetInProcessDecoderAudioTypeCache()->IsProfileSupported(type);
+ }
+ 
+ bool IsDecoderDolbyVisionProfileSupported(const VideoType& type) {
+@@ -599,6 +609,11 @@ void UpdateDefaultDecoderSupportedAudioTypes(
+   GetSupplementalDecoderAudioTypeCache()->UpdateCache(types);
+ }
+ 
++void UpdateInProcessDecoderSupportedAudioTypes(
++    const base::flat_set<AudioType>& types) {
++  GetInProcessDecoderAudioTypeCache()->UpdateCache(types);
++}
++
+ void UpdateDefaultEncoderSupportedVideoProfiles(
+     const base::flat_set<media::VideoCodecProfile>& profiles) {
+   GetSupplementalEncoderVideoProfileCache()->UpdateCache(profiles);
+diff --git media/base/supported_types.h media/base/supported_types.h
+index c8c942ea26609654027d4b617367d6695590e6a4..eb8158e4d3953e359e3ed5e2fc0bce65ce96563a 100644
+--- media/base/supported_types.h
++++ media/base/supported_types.h
+@@ -57,6 +57,12 @@ MEDIA_EXPORT bool IsPlatformDecoderSupportedVideoProfile(
+ MEDIA_EXPORT void UpdateDefaultDecoderSupportedAudioTypes(
+     const base::flat_set<AudioType>& types);
+ 
++// Sets the audio types a decoder in this process supports, such as a system
++// decoder loaded before the sandbox. Kept apart from the platform decoders'
++// types, which UpdateDefaultDecoderSupportedAudioTypes() replaces.
++MEDIA_EXPORT void UpdateInProcessDecoderSupportedAudioTypes(
++    const base::flat_set<AudioType>& types);
++
+ // This function lets the caller add additional video encoder codec profiles to
+ // those supported by default. Used primarily to add platform supported codec
+ // profiles once support is known.
+diff --git media/ffmpeg/ffmpeg_common.cc media/ffmpeg/ffmpeg_common.cc
+index 4f3b3ede7dac5b59982ab65dec63baec547416e3..ba7bf3f20d3ebe69d66bec74e995413ff751ba35 100644
+--- media/ffmpeg/ffmpeg_common.cc
++++ media/ffmpeg/ffmpeg_common.cc
+@@ -73,6 +73,49 @@ const char* GetAllowedVideoDecoders() {
+ #endif
+ }
+ 
++}  // namespace
++
++#if BUILDFLAG(IS_LINUX) && BUILDFLAG(USE_PROPRIETARY_CODECS) && \
++    (defined(ARCH_CPU_X86_64) || defined(ARCH_CPU_ARM64))
++// third_party/ffmpeg/libavcodec/aac_gst.h.
++extern "C" int ff_aac_gst_loaded(void);
++extern "C" int ff_aac_gst_orders_channels(const uint8_t* asc,
++                                          int asc_size,
++                                          int channels);
++
++// Stream probing that can open aac_gst decodes the first frame, so an AAC
++// config has the decoder's output rate and channels (SBR, PS) rather than the
++// signalled ones. aac_gst waits for a loaded decoder: a failed open would clear
++// the stream's channel layout.
++const char* GetAllowedAudioDecodersWithAacGst() {
++  static const base::NoDestructor<std::string> decoders(
++      std::string(GetAllowedAudioDecoders()) + ",aac_gst");
++  return ff_aac_gst_loaded() ? decoders->c_str() : GetAllowedAudioDecoders();
++}
++#else
++const char* GetAllowedAudioDecodersWithAacGst() {
++  return GetAllowedAudioDecoders();
++}
++#endif
++
++namespace {
++
++// aac_gst decodes a stream as silence when it can't tell the order its
++// GStreamer decoder puts the stream's channels out in. AudioType carries no
++// channel layout, so the stream's config is the one place that can refuse it.
++[[maybe_unused]] bool AacGstOrdersChannels(
++    const AVCodecContext* codec_context) {
++#if BUILDFLAG(IS_LINUX) && BUILDFLAG(USE_PROPRIETARY_CODECS) && \
++    (defined(ARCH_CPU_X86_64) || defined(ARCH_CPU_ARM64))
++  return !ff_aac_gst_loaded() ||
++         ff_aac_gst_orders_channels(codec_context->extradata,
++                                    codec_context->extradata_size,
++                                    codec_context->ch_layout.nb_channels);
++#else
++  return true;
++#endif
++}
++
+ void ApplyCodecContextSecuritySettings(AVCodecContext* codec_context) {
+   // Future versions of ffmpeg may copy the allow list from the format
+   // context.
+@@ -412,14 +455,19 @@ bool AVCodecContextToAudioDecoderConfig(const AVCodecContext* codec_context,
+       break;
+ #endif
+ #if BUILDFLAG(USE_PROPRIETARY_CODECS)
+-    // FFmpeg is built without its AAC decoder, so it doesn't fill
+-    // |sample_fmt|. AAC decodes only through a platform decoder, whose output
+-    // format is its own; the demuxer keeps the stream only where
++    // FFmpeg is built without its AAC decoder, so only aac_gst's stream
++    // probing fills |sample_fmt|. AAC decodes only through a platform decoder,
++    // whose output format is its own; the demuxer keeps the stream only where
+     // IsDecoderAACSupported() says one takes it.
+     case AudioCodec::kAAC:
+       if (codec_context->sample_fmt == AV_SAMPLE_FMT_NONE) {
+         sample_format = kSampleFormatF32;
+       }
++      // Leave a track aac_gst would play silent out: a video then plays
++      // without it and says so, and decodeAudioData() fails.
++      if (!AacGstOrdersChannels(codec_context)) {
++        return false;
++      }
+ #if BUILDFLAG(IS_MAC)
+       // Implicit SBR (ISO 14496-3 1.6.5.2): a plain AAC-LC
+       // AudioSpecificConfig (two bytes, object type 2, no extension) at a
+@@ -587,6 +635,10 @@ void AudioDecoderConfigToAVCodecContext(const AudioDecoderConfig& config,
+   codec_context->sample_rate = config.samples_per_second();
+ 
+   CopyBufferFromConfig(config, codec_context);
++  if (!codec_context->codec_whitelist) {
++    codec_context->codec_whitelist =
++        av_strdup(GetAllowedAudioDecodersWithAacGst());
++  }
+   ApplyCodecContextSecuritySettings(codec_context);
+ }
+ 
+diff --git media/ffmpeg/ffmpeg_common.h media/ffmpeg/ffmpeg_common.h
+index c8760c378efcc2b8307c2d49e071261b2e17eca0..f97c8b90e80197b608d0df8d6eb6df65954646f7 100644
+--- media/ffmpeg/ffmpeg_common.h
++++ media/ffmpeg/ffmpeg_common.h
+@@ -232,6 +232,10 @@ MEDIA_EXPORT int32_t HashCodecName(const char* codec_name);
+ // Returns the list of allowed decoders for audio.
+ MEDIA_EXPORT const char* GetAllowedAudioDecoders();
+ 
++// GetAllowedAudioDecoders(), plus aac_gst where it's built and a GStreamer AAC
++// decoder is loaded (media::PreloadGstAacBeforeSandbox()).
++MEDIA_EXPORT const char* GetAllowedAudioDecodersWithAacGst();
++
+ // Converts an FFmpeg timestamp in the given `time_base` to a `base::TimeDelta`.
+ // This function is a convenience wrapper around `ConvertFromTimeBase`.
+ MEDIA_EXPORT base::TimeDelta ConvertStreamTimestamp(const AVRational& time_base,
+diff --git media/ffmpeg/scripts/build_ffmpeg.py media/ffmpeg/scripts/build_ffmpeg.py
+index 380c9f30a7ba35ea7c90ac1ffa1816f71e038748..1a76325fb94a0fd58d0fc22c3bbf7d1ae38b5c99 100755
+--- media/ffmpeg/scripts/build_ffmpeg.py
++++ media/ffmpeg/scripts/build_ffmpeg.py
+@@ -1014,6 +1014,10 @@ def ConfigureAndBuild(target_arch, target_os, host_os, host_arch,
+             '--enable-libopenh264',
+             '--enable-decoder=libopenh264',
+         ])
++    # Discord: on Linux, aac_gst opens the system's GStreamer decoder at run
++    # time; that element does the decoding.
++    if target_os == 'linux' and target_arch in ('x64', 'arm64'):
++        configure_flags['Chrome'].append('--enable-decoder=aac_gst')
+ 
+     configure_flags['ChromeAndroid'].extend([
+         '--enable-demuxer=aac',
+diff --git media/filters/BUILD.gn media/filters/BUILD.gn
+index 93cacac48165a6c09bb5f8563645862cabfd8e51..1ea98eb1b38cb0052238c4ff104624bec4f21d96 100644
+--- media/filters/BUILD.gn
++++ media/filters/BUILD.gn
+@@ -239,6 +239,15 @@ source_set("filters") {
+     }
+   }
+ 
++  # Loads FFmpeg's aac_gst decoder, which opens the system's GStreamer at run
++  # time; its AAC decoder element does the decoding.
++  if (media_use_ffmpeg && is_linux && proprietary_codecs) {
++    sources += [
++      "gst_aac_preload.cc",
++      "gst_aac_preload.h",
++    ]
++  }
++
+   if (is_android) {
+     sources -= [
+       "decrypting_audio_decoder.cc",
+diff --git media/filters/audio_file_reader.cc media/filters/audio_file_reader.cc
+index 130e4da2d4ed8905d54531ef745ad486365bbfc2..f47e9ef6b9ecc9078e1c205b96448ac9c2053250 100644
+--- media/filters/audio_file_reader.cc
++++ media/filters/audio_file_reader.cc
+@@ -28,6 +28,7 @@
+ #include "media/ffmpeg/ffmpeg_common.h"
+ #include "media/ffmpeg/scoped_av_packet.h"
+ #include "media/filters/ffmpeg_audio_decoder.h"
++#include "media/filters/gst_aac_preload.h"
+ #include "media/filters/opus_audio_decoder.h"
+ #include "media/formats/mpeg/mpeg1_audio_stream_parser.h"
+ 
+@@ -80,6 +81,11 @@ bool AudioFileReader::OpenDecoder() {
+   }
+   // Only a callback's decoder may set the decoded format (see sample_rate()).
+   adopt_decoded_format_ = !!decoder_;
++#if defined(MEDIA_FFMPEG_USE_AAC_GST)
++  // So may aac_gst: probing takes the decoded format from its first output,
++  // but a decoder that holds that back leaves the signalled one.
++  adopt_decoded_format_ |= config.codec() == AudioCodec::kAAC;
++#endif
+ 
+   // Under a very specific set of circumstances, we can use the
+   // SymphoniaAudioDecoder.
+@@ -202,11 +208,13 @@ size_t AudioFileReader::Read(
+   if (decode_success) {
+     std::optional<DecoderStatus> flush_status;
+     // Flush the decoder.
++    draining_ = true;
+     decoder_->Decode(
+         DecoderBuffer::CreateEOSBuffer(),
+         base::BindOnce([](std::optional<DecoderStatus>& flush_status,
+                           DecoderStatus status) { flush_status = status; },
+                        std::ref(flush_status)));
++    draining_ = false;
+ 
+     // TODO(crbug.com/438286679): add more robust error checking to this method.
+     // Currently, we just ensure that the decode callback is ran, and not its
+@@ -293,7 +301,16 @@ void AudioFileReader::MaybeTrimAacFinalBuffer(AudioBuffer* buffer) {
+   // Method 1: Try to trim based on the last packet's duration reported by the
+   // demuxer (usually derived from the `stts` sample table). This is preferred
+   // because it uses the stream's native timescale and is sample-accurate.
+-  if (last_packet_duration_ > base::TimeDelta()) {
++  // A last packet with end discard padding was trimmed by the decoder's
++  // discard helper, which also knows where a decoder's delay put its end.
++  bool last_buffer_is_last_packets = !last_packet_has_end_discard_;
++#if defined(MEDIA_FFMPEG_USE_AAC_GST)
++  // What aac_gst drains is its decoder's delayed tail, not the last packet's
++  // audio; the container's duration still caps it below.
++  last_buffer_is_last_packets &= !pending_output_drained_;
++#endif
++  if (last_buffer_is_last_packets &&
++      last_packet_duration_ > base::TimeDelta()) {
+     int frames_read = buffer->frame_count();
+     const base::TimeDelta frame_duration =
+         AudioTimestampHelper::FramesToTime(frames_read, sample_rate());
+@@ -373,6 +390,7 @@ void AudioFileReader::OnOutput(scoped_refptr<AudioBuffer> buffer) {
+   }
+ 
+   pending_output_buffer_ = std::move(buffer);
++  pending_output_drained_ = draining_;
+ }
+ 
+ base::TimeDelta AudioFileReader::GetDuration() const {
+@@ -468,6 +486,8 @@ bool AudioFileReader::DecodePacket(const ScopedAVPacket& packet) {
+ 
+   auto discard_padding = GetDiscardPaddingFromAVPacket(
+       packet.get(), config_->samples_per_second());
++  last_packet_has_end_discard_ =
++      discard_padding && discard_padding->second.is_positive();
+   if (discard_padding) {
+     // We only allow front discard padding on the first packet.
+     if (last_packet_duration_ != kNoTimestamp &&
+diff --git media/filters/audio_file_reader.h media/filters/audio_file_reader.h
+index bcb124a407ab171785de094ba4b549f67ff441ce..7e68523127944ac32ce0dc06ece814de7eeb947f 100644
+--- media/filters/audio_file_reader.h
++++ media/filters/audio_file_reader.h
+@@ -144,6 +144,11 @@ class MEDIA_EXPORT AudioFileReader {
+   // Last timestamp starts at a valid value of zero.
+   base::TimeDelta last_packet_timestamp_;
+   base::TimeDelta last_packet_duration_ = kNoTimestamp;
++  bool last_packet_has_end_discard_ = false;
++  // Set while the decoder drains at the end of the stream, and whether the
++  // held buffer came out then.
++  bool draining_ = false;
++  bool pending_output_drained_ = false;
+ 
+   // Used in `OnOutput` to report errors that should cause the entire Read() to
+   // to stop.
+diff --git media/filters/ffmpeg_audio_decoder.cc media/filters/ffmpeg_audio_decoder.cc
+index 84725f4cd8fd159064ae19a30abd89940478e236..a90824494e7365b4c2dd0bb6db2d885258271733 100644
+--- media/filters/ffmpeg_audio_decoder.cc
++++ media/filters/ffmpeg_audio_decoder.cc
+@@ -29,6 +29,7 @@
+ #include "media/ffmpeg/ffmpeg_common.h"
+ #include "media/ffmpeg/ffmpeg_decoding_loop.h"
+ #include "media/filters/ffmpeg_glue.h"
++#include "media/filters/gst_aac_preload.h"
+ 
+ // Used to check static IsCodecSupported().
+ #if BUILDFLAG(ENABLE_SYMPHONIA)
+@@ -154,9 +155,14 @@ void FFmpegAudioDecoder::Initialize(const AudioDecoderConfig& config,
+     return;
+   }
+ 
+-  // FFmpeg is built without an AAC decoder: AAC decodes only through a
+-  // platform decoder.
++  // FFmpeg is built without an AAC decoder of its own: AAC decodes only
++  // through a platform decoder or, where it is built, aac_gst (FFmpeg's
++  // wrapper of the system's GStreamer decoder), which has no xHE-AAC.
++#if defined(MEDIA_FFMPEG_USE_AAC_GST)
++  if (config.profile() == AudioCodecProfile::kXHE_AAC) {
++#else
+   if (config.codec() == AudioCodec::kAAC) {
++#endif
+     std::move(bound_init_cb)
+         .Run(DecoderStatus(DecoderStatus::Codes::kUnsupportedCodec));
+     return;
+@@ -254,6 +260,7 @@ bool FFmpegAudioDecoder::FFmpegDecode(const DecoderBuffer& buffer) {
+     packet->size = base::checked_cast<int>(buffer_span.size());
+     packet->pts =
+         ConvertToTimeBase(codec_context_->time_base, buffer.timestamp());
++    last_input_timestamp_ = buffer.timestamp();
+ 
+     DCHECK(packet->data);
+     DCHECK_GT(packet->size, 0);
+@@ -353,8 +360,10 @@ bool FFmpegAudioDecoder::OnNewFrame(const DecoderBuffer& buffer,
+       config_.disable_discard_decoder_delay();
+     }
+ 
+-    if (is_sample_rate_change)
+-      ResetTimestampState(config_);
++    if (is_sample_rate_change) {
++      ResetTimestampState(config_,
++                          /*trim_decoder_delay=*/!output_since_delay_trim_);
++    }
+   }
+ 
+   // Get the AudioBuffer that the data was decoded into. Adjust the number
+@@ -368,9 +377,13 @@ bool FFmpegAudioDecoder::OnNewFrame(const DecoderBuffer& buffer,
+   if (unread_frames > 0)
+     output->TrimEnd(unread_frames);
+ 
++  // What a decoder puts out as it drains follows the last input buffer.
++  auto time_info =
++      buffer.end_of_stream()
++          ? AudioDiscardHelper::TimeInfo{last_input_timestamp_, {}, {}}
++          : AudioDiscardHelper::TimeInfo::FromBuffer(buffer);
+   // FFmpeg will silently discard opus preroll without providing an updated
+   // timestamp. To avoid double discard, we clamp to zero here.
+-  auto time_info = AudioDiscardHelper::TimeInfo::FromBuffer(buffer);
+   if (config_.should_discard_decoder_delay() &&
+       config_.codec() == AudioCodec::kOpus &&
+       time_info.timestamp < base::TimeDelta()) {
+@@ -379,6 +392,7 @@ bool FFmpegAudioDecoder::OnNewFrame(const DecoderBuffer& buffer,
+ 
+   *decoded_frame_this_loop = true;
+   if (discard_helper_->ProcessBuffers(time_info, output.get())) {
++    output_since_delay_trim_ = true;
+     if (is_config_change &&
+         output->sample_rate() != config_.samples_per_second()) {
+       // At the boundary of the config change, FFmpeg's AAC decoder gives the
+@@ -414,6 +428,13 @@ bool FFmpegAudioDecoder::ConfigureDecoder(const AudioDecoderConfig& config) {
+ 
+   if (!config.should_discard_decoder_delay())
+     codec_context_->flags2 |= AV_CODEC_FLAG2_SKIP_MANUAL;
++#if defined(MEDIA_FFMPEG_USE_AAC_GST)
++  // aac_gst's output runs its decoder's delay behind the stream. The discard
++  // helper trims that delay (see ResetTimestampState()) so that it can also
++  // move each buffer's discard padding by it; FFmpeg would only skip it.
++  if (config.codec() == AudioCodec::kAAC)
++    codec_context_->flags2 |= AV_CODEC_FLAG2_SKIP_MANUAL;
++#endif
+ 
+   AVDictionary* codec_options = nullptr;
+   if (config.codec() == AudioCodec::kOpus) {
+@@ -453,15 +474,29 @@ bool FFmpegAudioDecoder::ConfigureDecoder(const AudioDecoderConfig& config) {
+   return true;
+ }
+ 
+-void FFmpegAudioDecoder::ResetTimestampState(const AudioDecoderConfig& config) {
++void FFmpegAudioDecoder::ResetTimestampState(const AudioDecoderConfig& config,
++                                             bool trim_decoder_delay) {
+   // Opus codec delay is handled by ffmpeg.
+-  const int codec_delay =
++  int codec_delay =
+       config.codec() == AudioCodec::kOpus ? 0 : config.codec_delay();
++  int initial_discard = codec_delay;
++#if defined(MEDIA_FFMPEG_USE_AAC_GST)
++  // aac_gst's decoder starts its delay over only at the stream's start and on
++  // a flush. After a later change of rate the delay still shifts discard
++  // padding, but isn't discarded again.
++  if (config.codec() == AudioCodec::kAAC && codec_context_) {
++    codec_delay += codec_context_->delay;
++    if (trim_decoder_delay)
++      initial_discard = codec_delay;
++  }
++#endif
++  if (trim_decoder_delay)
++    output_since_delay_trim_ = false;
+   // TODO(crbug.com/498560799): Remove delayed discard functionality now that
+   // it's no loner used.
+   discard_helper_ = std::make_unique<AudioDiscardHelper>(
+       config.samples_per_second(), codec_delay, /*delayed_discard=*/false);
+-  discard_helper_->Reset(codec_delay);
++  discard_helper_->Reset(initial_discard);
+ }
+ 
+ int FFmpegAudioDecoder::GetAudioBuffer(struct AVCodecContext* s,
+diff --git media/filters/ffmpeg_audio_decoder.h media/filters/ffmpeg_audio_decoder.h
+index 007517cd819167a8940b398dde3239de8520168c..a7637540c28084f08c0d5937aa2177c67c6ed436 100644
+--- media/filters/ffmpeg_audio_decoder.h
++++ media/filters/ffmpeg_audio_decoder.h
+@@ -101,7 +101,10 @@ class MEDIA_EXPORT FFmpegAudioDecoder : public AudioDecoder {
+   // Releases resources associated with |codec_context_| .
+   void ReleaseFFmpegResources();
+ 
+-  void ResetTimestampState(const AudioDecoderConfig& config);
++  // Starts the discard helper over. |trim_decoder_delay| is false where the
++  // decoder's delay was trimmed already and the decoder didn't restart.
++  void ResetTimestampState(const AudioDecoderConfig& config,
++                           bool trim_decoder_delay = true);
+ 
+   // If the execution mode is set to asynchronous, wraps the `callback` in a
+   // bind post task on the current default task runner. Otherwise, a noop.
+@@ -139,6 +142,10 @@ class MEDIA_EXPORT FFmpegAudioDecoder : public AudioDecoder {
+   int av_sample_format_ = 0;
+ 
+   std::unique_ptr<AudioDiscardHelper> discard_helper_;
++  base::TimeDelta last_input_timestamp_;
++  // Whether |discard_helper_| put out audio since it was last set to trim the
++  // decoder's delay, so the delay is trimmed.
++  bool output_since_delay_trim_ = false;
+ 
+   scoped_refptr<AudioBufferMemoryPool> pool_;
+ 
+diff --git media/filters/ffmpeg_glue.cc media/filters/ffmpeg_glue.cc
+index fcacae3add97eea02fe6f99531c61be87797cf4c..ef39133d3e74e22d9fcbbca19a0e46096dbdd7d0 100644
+--- media/filters/ffmpeg_glue.cc
++++ media/filters/ffmpeg_glue.cc
+@@ -142,7 +142,8 @@ FFmpegGlue::FFmpegGlue(FFmpegURLProtocol* protocol) {
+   // memory usage.
+   //
+   // Note: FFmpeg will try to free these strings, so we must duplicate them.
+-  format_context_->codec_whitelist = av_strdup(GetAllowedAudioDecoders());
++  format_context_->codec_whitelist =
++      av_strdup(GetAllowedAudioDecodersWithAacGst());
+   format_context_->format_whitelist = av_strdup(GetAllowedDemuxers());
+ }
+ 
+diff --git media/filters/gst_aac_preload.cc media/filters/gst_aac_preload.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..3f38644f06ab716fcaaac192bc508abce9e657dc
+--- /dev/null
++++ media/filters/gst_aac_preload.cc
+@@ -0,0 +1,60 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "media/filters/gst_aac_preload.h"
++
++#if defined(MEDIA_FFMPEG_USE_AAC_GST)
++#include <string>
++
++#include "base/command_line.h"
++#include "base/files/file_path.h"
++#include "base/logging.h"
++#include "media/base/audio_codecs.h"
++#include "media/base/media_switches.h"
++#include "media/base/supported_types.h"
++
++// third_party/ffmpeg/libavcodec/aac_gst.h: the decoder is loaded once per
++// process and the result is kept.
++extern "C" {
++int ff_aac_gst_load(const char* plugin_path,
++                    const char* element,
++                    char* error,
++                    size_t error_size);
++int ff_aac_gst_self_test(char* warning, size_t warning_size);
++}
++#endif  // defined(MEDIA_FFMPEG_USE_AAC_GST)
++
++namespace media {
++
++void PreloadGstAacBeforeSandbox() {
++#if defined(MEDIA_FFMPEG_USE_AAC_GST)
++  const base::CommandLine& command_line =
++      *base::CommandLine::ForCurrentProcess();
++  if (!command_line.HasSwitch(switches::kGstAacPlugin)) {
++    return;
++  }
++  const base::FilePath plugin =
++      command_line.GetSwitchValuePath(switches::kGstAacPlugin);
++  const std::string element =
++      command_line.GetSwitchValueASCII(switches::kGstAacElement);
++  char message[256] = "";
++  if (ff_aac_gst_load(plugin.value().c_str(), element.c_str(), message,
++                      sizeof(message)) < 0) {
++    LOG(WARNING) << "AAC is unsupported: " << message;
++    return;
++  }
++  if (ff_aac_gst_self_test(message, sizeof(message)) < 0) {
++    LOG(WARNING) << "AAC is unsupported: " << element << ": " << message;
++    return;
++  }
++  if (message[0]) {
++    LOG(WARNING) << element << "'s self test: " << message;
++  }
++  // AAC-LC, HE-AAC and HE-AACv2 are all kUnknown; xHE-AAC isn't decoded.
++  UpdateInProcessDecoderSupportedAudioTypes(
++      {{AudioCodec::kAAC, AudioCodecProfile::kUnknown, false}});
++#endif  // defined(MEDIA_FFMPEG_USE_AAC_GST)
++}
++
++}  // namespace media
+diff --git media/filters/gst_aac_preload.h media/filters/gst_aac_preload.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..93617141ffce45147faedee14c34a7eda9f3c9e9
+--- /dev/null
++++ media/filters/gst_aac_preload.h
+@@ -0,0 +1,31 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef MEDIA_FILTERS_GST_AAC_PRELOAD_H_
++#define MEDIA_FILTERS_GST_AAC_PRELOAD_H_
++
++#include "build/build_config.h"
++#include "media/base/media_export.h"
++#include "media/media_buildflags.h"
++
++// FFmpeg's aac_gst decoder is configured in only for Chrome-branded Linux x64
++// and arm64 builds (media/ffmpeg/scripts/build_ffmpeg.py).
++#if BUILDFLAG(IS_LINUX) && BUILDFLAG(USE_PROPRIETARY_CODECS) && \
++    (defined(ARCH_CPU_X86_64) || defined(ARCH_CPU_ARM64))
++#define MEDIA_FFMPEG_USE_AAC_GST 1
++#endif
++
++namespace media {
++
++// Loads the GStreamer AAC decoder the embedder names with --gst-aac-plugin and
++// --gst-aac-element into FFmpeg's aac_gst decoder, and reports AAC as
++// supported (media::IsDecoderAACSupported) once it decodes a probe stream.
++// It loads the one named plugin before the sandbox starts, since a sandboxed
++// process can't open it. Does nothing without the switches, or where aac_gst
++// isn't built.
++MEDIA_EXPORT void PreloadGstAacBeforeSandbox();
++
++}  // namespace media
++
++#endif  // MEDIA_FILTERS_GST_AAC_PRELOAD_H_
