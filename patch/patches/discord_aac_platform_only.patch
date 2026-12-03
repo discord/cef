@@ -1,0 +1,746 @@
+diff --git media/base/supported_types.cc media/base/supported_types.cc
+index 36dc54192d5c0ab1df937b2ba1b25f46caa326ff..cdc53b077f9447d1324397faa0bbf44e35833cfa 100644
+--- media/base/supported_types.cc
++++ media/base/supported_types.cc
+@@ -277,16 +277,14 @@ bool IsDecoderAV1Supported(const VideoType& type) {
+ #endif
+ }
+ 
++// The one place AAC support is decided. FFmpeg is built without its AAC
++// decoder, so every AAC profile decodes only through a platform decoder, and
++// is supported exactly when one has reported the profile through
++// UpdateDefaultDecoderSupportedAudioTypes(): AudioToolbox on macOS. Where none
++// reports AAC (Linux), AAC is unsupported, and a platform decoder added there
++// turns it on by reporting its profiles once it has probed the system.
+ bool IsDecoderAACSupported(const AudioType& type) {
+-  if (type.profile != AudioCodecProfile::kXHE_AAC) {
+-    return true;
+-  }
+-#if BUILDFLAG(ENABLE_MOJO_AUDIO_DECODER) && \
+-    (BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN))
+   return GetSupplementalDecoderAudioTypeCache()->IsProfileSupported(type);
+-#else
+-  return false;
+-#endif
+ }
+ 
+ bool IsDecoderDolbyVisionProfileSupported(const VideoType& type) {
+diff --git media/ffmpeg/ffmpeg_common.cc media/ffmpeg/ffmpeg_common.cc
+index c04c50d407b3ad352d47f699e57c0802d66f4bc6..4f3b3ede7dac5b59982ab65dec63baec547416e3 100644
+--- media/ffmpeg/ffmpeg_common.cc
++++ media/ffmpeg/ffmpeg_common.cc
+@@ -411,6 +411,62 @@ bool AVCodecContextToAudioDecoderConfig(const AVCodecContext* codec_context,
+       sample_format = kSampleFormatMpegHAudio;
+       break;
+ #endif
++#if BUILDFLAG(USE_PROPRIETARY_CODECS)
++    // FFmpeg is built without its AAC decoder, so it doesn't fill
++    // |sample_fmt|. AAC decodes only through a platform decoder, whose output
++    // format is its own; the demuxer keeps the stream only where
++    // IsDecoderAACSupported() says one takes it.
++    case AudioCodec::kAAC:
++      if (codec_context->sample_fmt == AV_SAMPLE_FMT_NONE) {
++        sample_format = kSampleFormatF32;
++      }
++#if BUILDFLAG(IS_MAC)
++      // Implicit SBR (ISO 14496-3 1.6.5.2): a plain AAC-LC
++      // AudioSpecificConfig (two bytes, object type 2, no extension) at a
++      // core rate of at most 24 kHz may carry SBR, and for a mono core
++      // parametric stereo, in its frames alone. Where FFmpeg has its AAC
++      // decoder, stream probing finds them and the config says twice the
++      // core rate, stereo for a mono core. Here nothing decodes while
++      // probing, so give the config that rate and those channels: it is what
++      // tells AudioToolboxAudioDecoder to decode the SBR layer, and it
++      // upsamples a stream that has none.
++      if (const auto asc = AVCodecContextExtraDataToSpan(codec_context);
++          asc.size() >= 2 &&
++          std::ranges::all_of(asc.subspan(2u),
++                              [](uint8_t byte) { return byte == 0; })) {
++        constexpr std::array<int, 6> kCoreRates = {24000, 22050, 16000,
++                                                   12000, 11025, 8000};
++        const int object_type = asc[0] >> 3;
++        const int frequency_index = ((asc[0] & 0x07) << 1) | (asc[1] >> 7);
++        const int channel_config = (asc[1] >> 3) & 0x0F;
++        if (object_type == 2 && (asc[1] & 0x07) == 0 && channel_config >= 1 &&
++            channel_config <= 7 && frequency_index >= 6 &&
++            frequency_index <= 11 &&
++            codec_context->sample_rate == kCoreRates[frequency_index - 6]) {
++          std::unique_ptr<AVCodecContext, ScopedPtrAVFreeContext> decoded(
++              avcodec_alloc_context3(nullptr));
++          AVCodecParameters* parameters = avcodec_parameters_alloc();
++          const bool copied =
++              decoded && parameters &&
++              avcodec_parameters_from_context(parameters, codec_context) >=
++                  0 &&
++              avcodec_parameters_to_context(decoded.get(), parameters) >= 0;
++          avcodec_parameters_free(&parameters);
++          if (copied) {
++            // At twice the core rate this config isn't a candidate again.
++            decoded->sample_rate = 2 * codec_context->sample_rate;
++            if (channel_config == 1) {
++              av_channel_layout_uninit(&decoded->ch_layout);
++              av_channel_layout_default(&decoded->ch_layout, 2);
++            }
++            return AVCodecContextToAudioDecoderConfig(
++                decoded.get(), encryption_scheme, config);
++          }
++        }
++      }
++#endif
++      break;
++#endif
+ 
+     default:
+       break;
+@@ -479,6 +535,10 @@ bool AVCodecContextToAudioDecoderConfig(const AVCodecContext* codec_context,
+       if (aac_parser.Parse(extra_data, &media_log))
+         config->set_profile(aac_parser.GetProfile());
+     }
++    // No FFmpeg sample format to check against (see above).
++    if (codec_context->sample_fmt == AV_SAMPLE_FMT_NONE) {
++      return true;
++    }
+   }
+ #endif
+ 
+diff --git media/filters/mac/audio_toolbox_audio_decoder.cc media/filters/mac/audio_toolbox_audio_decoder.cc
+index 03c8cf1b0eaaf730970467a0a0bcb5eaebd9b64c..2e415f49560db406a98e7bc11e26c5d7dede8293 100644
+--- media/filters/mac/audio_toolbox_audio_decoder.cc
++++ media/filters/mac/audio_toolbox_audio_decoder.cc
+@@ -5,19 +5,25 @@
+ #include "media/filters/mac/audio_toolbox_audio_decoder.h"
+ 
+ #include <algorithm>
++#include <limits>
+ #include <optional>
++#include <utility>
++#include <vector>
+ 
+ #include "base/apple/osstatus_logging.h"
+ #include "base/auto_reset.h"
+ #include "base/functional/bind.h"
+ #include "base/logging.h"
+ #include "base/memory/raw_ptr.h"
++#include "base/numerics/safe_conversions.h"
+ #include "base/task/bind_post_task.h"
+ #include "media/base/audio_buffer.h"
+ #include "media/base/audio_bus.h"
+ #include "media/base/audio_codecs.h"
+ #include "media/base/audio_discard_helper.h"
++#include "media/base/audio_timestamp_helper.h"
+ #include "media/base/channel_layout.h"
++#include "media/base/decoder_buffer.h"
+ #include "media/base/limiting_audio_queue.h"
+ #include "media/base/limits.h"
+ #include "media/base/mac/channel_layout_util_mac.h"
+@@ -25,6 +31,7 @@
+ #include "media/base/status.h"
+ #include "media/base/timestamp_constants.h"
+ #include "media/formats/mp4/es_descriptor.h"
++#include "media/formats/mpeg/adts_constants.h"
+ #include "media/media_buildflags.h"
+ 
+ namespace media {
+@@ -40,13 +47,144 @@ bool CanUseAudioToolbox(const AudioDecoderConfig& config) {
+     return true;
+   }
+ #endif
+-  // We use AudioToolbox for decoding xHE-AAC content and that's available on
+-  // macOS 10.15 or higher.
+-  return config.profile() == AudioCodecProfile::kXHE_AAC;
++  // AudioToolbox decodes every AAC profile: FFmpeg is built without its AAC
++  // decoder, so AAC decodes only here.
++  return config.codec() == AudioCodec::kAAC;
++}
++
++// The size of the ADTS header when |data| is exactly one ADTS frame, else 0.
++// MSE's MP4 parser prepends ADTS headers to AAC frames, and ADTS files carry
++// them; AudioConverter takes raw AAC frames.
++size_t AdtsHeaderSize(base::span<const uint8_t> data) {
++  if (data.size() < kADTSHeaderMinSize || data[0] != 0xFF ||
++      (data[1] & 0xF6) != 0xF0) {
++    return 0;
++  }
++  const size_t header_size =
++      (data[1] & 0x01) ? kADTSHeaderSizeNoCrc : kADTSHeaderSizeWithCrc;
++  const size_t frame_size = static_cast<size_t>(
++      ((data[3] & 0x03) << 11) | (data[4] << 3) | ((data[5] & 0xE0) >> 5));
++  if (frame_size != data.size() || frame_size <= header_size) {
++    return 0;
++  }
++  return header_size;
++}
++
++// A two-byte AudioSpecificConfig for AAC-LC from |config|, for streams whose
++// demuxer gives no codec specific data (an esds or Matroska track without
++// one). Empty when |config| has no ADTS sampling frequency index or channel
++// configuration.
++std::vector<uint8_t> AacLcSpecificConfig(const AudioDecoderConfig& config) {
++  const auto rate =
++      std::ranges::find(kADTSFrequencyTable, config.samples_per_second());
++  const int channels = config.channels();
++  if (rate == kADTSFrequencyTable.end() || channels < 1 || channels > 8 ||
++      channels == 7) {
++    return {};
++  }
++  const int frequency_index =
++      static_cast<int>(rate - kADTSFrequencyTable.begin());
++  // ADTS channel configurations 1-6 are that many channels; 7 is 7.1.
++  const int channel_config = channels == 8 ? 7 : channels;
++  constexpr int kAacLcObjectType = 2;
++  return {
++      static_cast<uint8_t>((kAacLcObjectType << 3) | (frequency_index >> 1)),
++      static_cast<uint8_t>(((frequency_index & 1) << 7) |
++                           (channel_config << 3))};
++}
++
++// An explicit HE-AAC AudioSpecificConfig for |specific_config| when |config|
++// signals implicit SBR, else empty. Implicit signalling (ISO 14496-3 1.6.5.2)
++// is a plain AAC-LC config (object type 2, no SBR extension) at a core rate of
++// at most 24 kHz whose frames carry SBR, and for a mono core parametric
++// stereo; a config at twice the core rate (stereo for a mono core) says to
++// decode them. AudioToolbox decodes only the core of such a stream unless its
++// config names HE-AAC (5), or HE-AACv2 (29) for parametric stereo; then it
++// decodes the SBR layer, and upsamples a stream that has no SBR.
++std::vector<uint8_t> ImplicitHeAacSpecificConfig(
++    base::span<const uint8_t> specific_config,
++    const AudioDecoderConfig& config) {
++  // Two bytes: object type, frequency index, channel configuration and three
++  // GASpecificConfig bits (1024-frame packets, no core coder, no extension).
++  // Anything after them but zero padding is an extension.
++  if (specific_config.size() < 2 ||
++      std::ranges::any_of(specific_config.subspan(2u),
++                          [](uint8_t byte) { return byte != 0; })) {
++    return {};
++  }
++  constexpr int kAacLcObjectType = 2;
++  constexpr int kSbrObjectType = 5;
++  constexpr int kPsObjectType = 29;
++  const int object_type = specific_config[0] >> 3;
++  const int frequency_index =
++      ((specific_config[0] & 0x07) << 1) | (specific_config[1] >> 7);
++  const int channel_config = (specific_config[1] >> 3) & 0x0F;
++  const int ga_specific_config = specific_config[1] & 0x07;
++  // 24 kHz to 8 kHz are indices 6 to 11; twice each is 3 entries before it.
++  constexpr int kSbrIndexOffset = 3;
++  if (object_type != kAacLcObjectType || ga_specific_config != 0 ||
++      channel_config < 1 || channel_config > 7 || frequency_index < 6 ||
++      frequency_index > 11 ||
++      config.samples_per_second() !=
++          kADTSFrequencyTable[frequency_index - kSbrIndexOffset]) {
++    return {};
++  }
++  const bool parametric_stereo = channel_config == 1 && config.channels() == 2;
++  // Object type, frequency index, channel configuration, extension frequency
++  // index, the core's object type and its GASpecificConfig: 25 bits.
++  const uint32_t bits =
++      static_cast<uint32_t>(parametric_stereo ? kPsObjectType
++                                              : kSbrObjectType)
++          << 27 |
++      static_cast<uint32_t>(frequency_index) << 23 |
++      static_cast<uint32_t>(channel_config) << 19 |
++      static_cast<uint32_t>(frequency_index - kSbrIndexOffset) << 15 |
++      static_cast<uint32_t>(kAacLcObjectType) << 10;
++  return {static_cast<uint8_t>(bits >> 24), static_cast<uint8_t>(bits >> 16),
++          static_cast<uint8_t>(bits >> 8), static_cast<uint8_t>(bits)};
++}
++
++// The time info of output that holds |earlier|'s audio, a packet whose fills
++// put out nothing, and then |later|'s: |earlier|'s timestamp, both durations,
++// and both packets' discard padding. A front trim that takes all of |earlier|
++// goes on into |later|; |earlier|'s end trim stands only when nothing follows
++// it (|later| is the end of the stream), as an end trim can't drop audio from
++// the middle of an output.
++AudioDiscardHelper::TimeInfo CarryTimeInfo(
++    AudioDiscardHelper::TimeInfo earlier,
++    const AudioDiscardHelper::TimeInfo& later) {
++  auto [front, end] =
++      earlier.discard_padding.value_or(DecoderBuffer::DiscardPadding());
++  const auto [later_front, later_end] =
++      later.discard_padding.value_or(DecoderBuffer::DiscardPadding());
++  if (front == kInfiniteDuration && earlier.duration.is_positive()) {
++    front = earlier.duration;
++  }
++  if (front != kInfiniteDuration && front >= earlier.duration &&
++      later_front.is_positive()) {
++    front = later_front != kInfiniteDuration ? front + later_front
++            : later.duration.is_positive()   ? front + later.duration
++                                             : kInfiniteDuration;
++  }
++  if (later.duration.is_positive() || later.discard_padding) {
++    end = later_end;
++  }
++  // An output dropped whole has no end trim.
++  if (front == kInfiniteDuration) {
++    end = base::TimeDelta();
++  }
++  earlier.duration += later.duration;
++  earlier.discard_padding.reset();
++  if (front.is_positive() || end.is_positive()) {
++    earlier.discard_padding.emplace(front, end);
++  }
++  return earlier;
+ }
+ 
+ struct InputData {
+   raw_ptr<DecoderBuffer> buffer = nullptr;
++  // Bytes at the start of |buffer| the decoder skips: an ADTS header.
++  size_t offset = 0;
+   AudioStreamPacketDescription packet = {};
+ };
+ 
+@@ -60,18 +198,25 @@ OSStatus ProvideInputCallback(AudioConverterRef decoder,
+                               AudioStreamPacketDescription** packets,
+                               void* user_data) {
+   auto* input_data = reinterpret_cast<InputData*>(user_data);
+-  if (!input_data->buffer || input_data->buffer->end_of_stream()) {
++  if (!input_data->buffer) {
+     *num_packets = 0;
+     return kNoMoreDataError;
+   }
++  if (input_data->buffer->end_of_stream()) {
++    // No packets and no error is how a converter learns the stream ended;
++    // only then does it put out the audio its decoder delay still holds.
++    *num_packets = 0;
++    return noErr;
++  }
+ 
+   *num_packets = buffer_list->mNumberBuffers = 1;
+   buffer_list->mBuffers[0].mNumberChannels = 0;
+-  buffer_list->mBuffers[0].mDataByteSize = input_data->buffer->size();
++  const auto data = base::span(*input_data->buffer).subspan(input_data->offset);
++  buffer_list->mBuffers[0].mDataByteSize =
++      base::checked_cast<UInt32>(data.size());
+ 
+   // No const version of this API unfortunately, so we need const_cast().
+-  buffer_list->mBuffers[0].mData =
+-      const_cast<uint8_t*>(base::span(*input_data->buffer).data());
++  buffer_list->mBuffers[0].mData = const_cast<uint8_t*>(data.data());
+ 
+   if (packets)
+     *packets = &input_data->packet;
+@@ -116,7 +261,7 @@ void AudioToolboxAudioDecoder::Initialize(const AudioDecoderConfig& config,
+                                           const WaitingCB& waiting_cb) {
+   if (!CanUseAudioToolbox(config)) {
+     DLOG(WARNING)
+-        << "Only xHE-AAC/AC3/E-AC3 decoding is supported by this decoder.";
++        << "Only AAC/AC3/E-AC3 decoding is supported by this decoder.";
+     std::move(init_cb).Run(DecoderStatus::Codes::kUnsupportedCodec);
+     return;
+   }
+@@ -164,86 +309,167 @@ void AudioToolboxAudioDecoder::Decode(scoped_refptr<DecoderBuffer> buffer,
+   InputData input_data;
+   input_data.buffer = buffer.get();
+ 
+-  if (!buffer->end_of_stream()) {
++  AudioDiscardHelper::TimeInfo time_info;
++  if (buffer->end_of_stream()) {
++    time_info = AudioDiscardHelper::TimeInfo{
++        last_input_timestamp_ == kNoTimestamp ? base::TimeDelta()
++                                              : last_input_timestamp_,
++        base::TimeDelta(), std::nullopt};
++  } else {
+     if (buffer->size() == 0) {
+       OnOutputReady(AudioDiscardHelper::TimeInfo::FromBuffer(*buffer), nullptr);
+       std::move(decode_cb_bound).Run(OkStatus());
+       return;
+     }
+     last_input_timestamp_ = buffer->timestamp();
+-    input_data.packet.mDataByteSize = buffer->size();
++    if (strip_adts_) {
++      input_data.offset = AdtsHeaderSize(base::span(*buffer));
++    }
++    input_data.packet.mDataByteSize =
++        base::checked_cast<UInt32>(buffer->size() - input_data.offset);
++    time_info = AudioDiscardHelper::TimeInfo::FromBuffer(*buffer);
++    // A packet without a duration holds one packet of output, for its trims
++    // and the frames the converter holds.
++    if (!time_info.duration.is_positive()) {
++      time_info.duration = AudioTimestampHelper::FramesToTime(
++          output_bus_->frames(), sample_rate_);
++    }
++    held_frames_ +=
++        AudioTimestampHelper::TimeToFrames(time_info.duration, sample_rate_);
++    last_buffer_trimmed_ =
++        time_info.discard_padding &&
++        (time_info.discard_padding->first == kInfiniteDuration ||
++         time_info.discard_padding->second.is_positive());
++  }
++  // A packet that put out nothing hands its timestamp and trims on.
++  const bool carried = carried_time_info_.has_value();
++  if (carried) {
++    time_info = CarryTimeInfo(*std::exchange(carried_time_info_, std::nullopt),
++                              time_info);
+   }
+ 
+-  // Must be filled in each time in case AudioConverterFillComplexBuffer()
+-  // modified it during a previous call.
+-  output_buffer_list_->mNumberBuffers = output_bus_->channels();
++  // What the end of the stream drains is past its trimmed end once the
++  // stream has put something out; with nothing out yet it is the stream.
++  const bool drop_drained = buffer->end_of_stream() && output_started_ &&
++                            (trim_counts_delay_ || last_buffer_trimmed_);
++  // Except that packets carried here come out of the drain first: it keeps
++  // their audio, up to their end trim.
++  int64_t frames_to_keep = std::numeric_limits<int64_t>::max();
++  if (drop_drained) {
++    frames_to_keep = 0;
++    const auto [front, end] =
++        time_info.discard_padding.value_or(DecoderBuffer::DiscardPadding());
++    if (carried && front != kInfiniteDuration) {
++      frames_to_keep = std::max<int64_t>(
++          AudioTimestampHelper::TimeToFrames(time_info.duration - end,
++                                             sample_rate_),
++          0);
++      if (end.is_positive()) {
++        time_info.discard_padding->second = base::TimeDelta();
++      }
++    }
++  }
++  bool put_out = false;
++
++  // Fills until the converter asks for input it no longer has: a packet's
++  // audio can come out over several fills, or none while the decoder delay
++  // fills. At the end of the stream the fills put out what that delay held.
++  while (true) {
++    // Must be filled in each time in case AudioConverterFillComplexBuffer()
++    // modified it during a previous call.
++    output_buffer_list_->mNumberBuffers = output_bus_->channels();
++
++    // SAFETY: In `CreateDecoder` , we allocate memory for
++    // `output_buffer_list_` of `sizeof(AudioBufferList) +
++    // output_bus_->channels() * sizeof(AudioBuffer)`.
++    //
++    // From
++    // https://developer.apple.com/documentation/coreaudiotypes/audiobufferlist
++    // we learn that the structure of `AudioBufferList` is:
++    //
++    // ```
++    // struct AudioBufferList {
++    //   UInt32 mNumberBuffers;
++    //   AudioBuffer mBuffers[1];  // this is a variable length array of
++    //                             // mNumberBuffers elements
++    // };
++    // ```
++    //
++    // So the size of `output_buffer_list_` is sufficient.
++    auto buffer_span = UNSAFE_BUFFERS(base::span(
++        output_buffer_list_->mBuffers, output_buffer_list_->mNumberBuffers));
++    for (int i = 0; i < output_bus_->channels(); ++i) {
++      buffer_span[i].mNumberChannels = 1;
++      buffer_span[i].mDataByteSize = output_bus_->frames() * sizeof(float);
++      buffer_span[i].mData = output_bus_->channel(i).data();
++    }
+ 
+-  // SAFETY: In `CreateDecoder` , we allocate memory for `output_buffer_list_`
+-  // of `sizeof(AudioBufferList) + output_bus_->channels() *
+-  // sizeof(AudioBuffer)`.
+-  //
+-  // From
+-  // https://developer.apple.com/documentation/coreaudiotypes/audiobufferlist we
+-  // learn that the structure of `AudioBufferList` is:
+-  //
+-  // ```
+-  // struct AudioBufferList {
+-  //   UInt32 mNumberBuffers;
+-  //   AudioBuffer mBuffers[1];  // this is a variable length array of
+-  //                             // mNumberBuffers elements
+-  // };
+-  // ```
+-  //
+-  // So the size of `output_buffer_list_` is sufficient.
+-  auto buffer_span = UNSAFE_BUFFERS(base::span(
+-      output_buffer_list_->mBuffers, output_buffer_list_->mNumberBuffers));
+-  for (int i = 0; i < output_bus_->channels(); ++i) {
+-    buffer_span[i].mNumberChannels = 1;
+-    buffer_span[i].mDataByteSize = output_bus_->frames() * sizeof(float);
+-    buffer_span[i].mData = output_bus_->channel(i).data();
+-  }
+-
+-  // Decodes |num_frames| of encoded data into |output_bus_| by calling the
+-  // ProvideInputCallback to fill an AudioBufferList that points into
+-  // |input_data|. See media::AudioConverter for a similar mechanism.
+-  UInt32 num_frames = output_bus_->frames();
+-  auto result = AudioConverterFillComplexBuffer(
+-      decoder_.get(), ProvideInputCallback, &input_data, &num_frames,
+-      output_buffer_list_.get(), nullptr);
+-
+-  if (result == kNoMoreDataError && !num_frames) {
+-    if (buffer->end_of_stream()) {
+-      limiter_queue_->Flush();
++    // Decodes up to |num_frames| into |output_bus_|, pulling encoded data
++    // through ProvideInputCallback. See media::AudioConverter for a similar
++    // mechanism.
++    UInt32 num_frames = output_bus_->frames();
++    const auto result = AudioConverterFillComplexBuffer(
++        decoder_.get(), ProvideInputCallback, &input_data, &num_frames,
++        output_buffer_list_.get(), nullptr);
++    if (result != noErr && result != kNoMoreDataError) {
++      OSSTATUS_MEDIA_LOG(ERROR, result, media_log_)
++          << "AudioConverterFillComplexBuffer() failed";
++      std::move(decode_cb_bound)
++          .Run(DecoderStatus::Codes::kPlatformDecodeFailure);
++      return;
++    }
++    if (!num_frames) {
++      break;
+     }
+ 
+-    std::move(decode_cb_bound).Run(OkStatus());
+-    return;
++    held_frames_ = std::max<int64_t>(held_frames_ - num_frames, 0);
++    if (!output_started_ && time_info.discard_padding &&
++        time_info.discard_padding->first.is_positive()) {
++      // The converter leaves its decoder delay (still held) out of the start
++      // of its output, and the container's priming counts that delay too. A
++      // buffer dropped whole drops the delay with it.
++      trim_counts_delay_ = true;
++      if (time_info.discard_padding->first != kInfiniteDuration) {
++        time_info.discard_padding->first = std::max(
++            base::TimeDelta(),
++            time_info.discard_padding->first -
++                AudioTimestampHelper::FramesToTime(held_frames_, sample_rate_));
++      }
++    }
++    output_started_ = true;
++    put_out = true;
++
++    const int64_t frames_to_push =
++        std::min<int64_t>(num_frames, frames_to_keep);
++    frames_to_keep -= frames_to_push;
++    if (frames_to_push > 0) {
++      limiter_queue_->Push(
++          *output_bus_, base::checked_cast<int>(frames_to_push),
++          time_info.timestamp,
++          base::BindOnce(&AudioToolboxAudioDecoder::OnOutputReady,
++                         base::Unretained(this), time_info));
++    }
++    // A packet's padding is all in its first output.
++    time_info.discard_padding.reset();
++    if (result == kNoMoreDataError) {
++      break;
++    }
+   }
+ 
+-  if (result != noErr && result != kNoMoreDataError) {
+-    OSSTATUS_MEDIA_LOG(ERROR, result, media_log_)
+-        << "AudioConverterFillComplexBuffer() failed";
+-    std::move(decode_cb_bound)
+-        .Run(DecoderStatus::Codes::kPlatformDecodeFailure);
+-    return;
++  if (!put_out && !buffer->end_of_stream()) {
++    carried_time_info_ = time_info;
+   }
+ 
+-  base::TimeDelta timestamp;
+-  AudioDiscardHelper::TimeInfo time_info;
+   if (buffer->end_of_stream()) {
+-    timestamp = last_input_timestamp_ == kNoTimestamp ? base::TimeDelta()
+-                                                      : last_input_timestamp_;
+-    time_info = AudioDiscardHelper::TimeInfo{timestamp, base::TimeDelta(),
+-                                             std::nullopt};
+-  } else {
+-    timestamp = buffer->timestamp();
+-    time_info = AudioDiscardHelper::TimeInfo::FromBuffer(*buffer);
++    // A converter that saw the end of a stream takes no more input until
++    // it's reset.
++    const auto result = AudioConverterReset(decoder_.get());
++    OSSTATUS_DLOG_IF(WARNING, result != noErr, result)
++        << "AudioConverterReset() failed";
++    ResetStreamState();
++    limiter_queue_->Flush();
+   }
+ 
+-  limiter_queue_->Push(*output_bus_, num_frames, timestamp,
+-                       base::BindOnce(&AudioToolboxAudioDecoder::OnOutputReady,
+-                                      base::Unretained(this), time_info));
+-
+   std::move(decode_cb_bound).Run(OkStatus());
+ }
+ 
+@@ -257,25 +483,55 @@ void AudioToolboxAudioDecoder::Reset(base::OnceClosure reset_cb) {
+   discard_helper_->Reset(discard_helper_->decoder_delay());
+   limiter_queue_->Clear();
+   last_input_timestamp_ = kNoTimestamp;
++  ResetStreamState();
+   base::BindPostTaskToCurrentDefault(std::move(reset_cb)).Run();
+ }
+ 
++void AudioToolboxAudioDecoder::ResetStreamState() {
++  held_frames_ = 0;
++  output_started_ = false;
++  trim_counts_delay_ = false;
++  last_buffer_trimmed_ = false;
++  carried_time_info_.reset();
++}
++
+ bool AudioToolboxAudioDecoder::NeedsBitstreamConversion() const {
+-  // AAC shouldn't have an ADTS header for xHE-AAC since the AOT for xHE-AAC
+-  // doesn't fit within the ADTS header limitations.
++  // Decode() strips ADTS headers itself, and xHE-AAC's object type doesn't
++  // fit in an ADTS header.
+   return false;
+ }
+ 
+ bool AudioToolboxAudioDecoder::CreateDecoder(const AudioDecoderConfig& config) {
+   AudioStreamBasicDescription input_format = {};
+   std::vector<uint8_t> magic_cookie;
++  strip_adts_ = false;
+ 
+   switch (config.codec()) {
+     case AudioCodec::kAAC: {
+-      // Input is xHE-AAC / USAC.
+-      CHECK_EQ(config.profile(), AudioCodecProfile::kXHE_AAC);
+-      input_format.mFormatID = kAudioFormatMPEGD_USAC;
+-      magic_cookie = mp4::ESDescriptor::CreateEsds(config.extra_data());
++      // Input is xHE-AAC / USAC, or MPEG-4 AAC (AAC-LC, HE-AAC, HE-AACv2),
++      // whose object type macOS reads from the magic cookie.
++      const bool usac = config.profile() == AudioCodecProfile::kXHE_AAC;
++      strip_adts_ = !usac;
++      input_format.mFormatID =
++          usac ? kAudioFormatMPEGD_USAC : kAudioFormatMPEG4AAC;
++      std::vector<uint8_t> specific_config = config.extra_data();
++      if (specific_config.empty() && !usac) {
++        specific_config = AacLcSpecificConfig(config);
++      }
++      if (auto he_aac = ImplicitHeAacSpecificConfig(specific_config, config);
++          !usac && !he_aac.empty()) {
++        MEDIA_LOG(INFO, media_log_)
++            << "Decoding implicitly signalled "
++            << ((he_aac[0] >> 3) == 29 ? "HE-AACv2" : "HE-AAC") << " at "
++            << config.samples_per_second() << " Hz";
++        specific_config = std::move(he_aac);
++      }
++      if (specific_config.empty()) {
++        MEDIA_LOG(ERROR, media_log_)
++            << "AAC config has no AudioSpecificConfig";
++        return false;
++      }
++      magic_cookie = mp4::ESDescriptor::CreateEsds(specific_config);
+ 
+       // Have macOS fill in the rest of the input_format for us.
+       UInt32 format_size = sizeof(input_format);
+@@ -287,6 +543,32 @@ bool AudioToolboxAudioDecoder::CreateDecoder(const AudioDecoderConfig& config) {
+             << "AudioFormatGetProperty() failed";
+         return false;
+       }
++
++      // HE-AAC and HE-AACv2 list their layers best first: decode the SBR
++      // (and parametric stereo) layer, not just the AAC-LC core.
++      if (!usac) {
++        AudioFormatInfo format_info = {};
++        format_info.mASBD = input_format;
++        format_info.mMagicCookie = magic_cookie.data();
++        format_info.mMagicCookieSize =
++            base::checked_cast<UInt32>(magic_cookie.size());
++        UInt32 list_size = 0;
++        status = AudioFormatGetPropertyInfo(kAudioFormatProperty_FormatList,
++                                            sizeof(format_info), &format_info,
++                                            &list_size);
++        if (status == noErr && list_size >= sizeof(AudioFormatListItem)) {
++          std::vector<AudioFormatListItem> layers(list_size /
++                                                  sizeof(AudioFormatListItem));
++          list_size = base::checked_cast<UInt32>(layers.size() *
++                                                 sizeof(AudioFormatListItem));
++          status = AudioFormatGetProperty(kAudioFormatProperty_FormatList,
++                                          sizeof(format_info), &format_info,
++                                          &list_size, layers.data());
++          if (status == noErr && list_size >= sizeof(AudioFormatListItem)) {
++            input_format = layers.front().mASBD;
++          }
++        }
++      }
+       break;
+     }
+ #if BUILDFLAG(ENABLE_PLATFORM_AC3_EAC3_AUDIO)
+@@ -424,7 +706,9 @@ bool AudioToolboxAudioDecoder::CreateDecoder(const AudioDecoderConfig& config) {
+           << "AudioConverterSetProperty() failed";
+       return false;
+     }
++  }
+ 
++  if (config.profile() == AudioCodecProfile::kXHE_AAC) {
+     // macOS doesn't provide a default target loudness. Use the value
+     // recommended by Fraunhofer. AC3/E-AC3 doesn't support set this,
+     // so limit this to xHE-AAC only.
+@@ -452,6 +736,8 @@ bool AudioToolboxAudioDecoder::CreateDecoder(const AudioDecoderConfig& config) {
+     }
+   }
+ 
++  sample_rate_ = input_format.mSampleRate;
++  ResetStreamState();
+   discard_helper_ = std::make_unique<AudioDiscardHelper>(
+       input_format.mSampleRate, config.codec_delay(), false);
+   discard_helper_->Reset(config.codec_delay());
+diff --git media/filters/mac/audio_toolbox_audio_decoder.h media/filters/mac/audio_toolbox_audio_decoder.h
+index b50c0ca201a937460c64e609a483295bb07be8fe..6710349992828c5ddfcd6af54e4ac0bbeaeecf3f 100644
+--- media/filters/mac/audio_toolbox_audio_decoder.h
++++ media/filters/mac/audio_toolbox_audio_decoder.h
+@@ -7,7 +7,9 @@
+ 
+ #include <AudioToolbox/AudioToolbox.h>
+ 
++#include <cstdint>
+ #include <memory>
++#include <optional>
+ 
+ #include "base/apple/scoped_typeref.h"
+ #include "base/memory/free_deleter.h"
+@@ -56,6 +58,10 @@ class MEDIA_EXPORT AudioToolboxAudioDecoder : public AudioDecoder {
+ 
+   bool CreateDecoder(const AudioDecoderConfig& config);
+ 
++  // Forgets what the converter held and how the stream was trimmed, for a
++  // converter that was just reset.
++  void ResetStreamState();
++
+   void OnOutputReady(AudioDiscardHelper::TimeInfo time_info,
+                      scoped_refptr<AudioBuffer> output_buffer);
+ 
+@@ -78,6 +84,32 @@ class MEDIA_EXPORT AudioToolboxAudioDecoder : public AudioDecoder {
+   // Keeps track of the last input timestamp to use for output generated during
+   // flush (EOS).
+   base::TimeDelta last_input_timestamp_ = kNoTimestamp;
++
++  // Whether the stream is MPEG-4 AAC, whose frames may carry ADTS headers.
++  bool strip_adts_ = false;
++
++  // The decoder's output rate.
++  int sample_rate_ = 0;
++
++  // Frames of the input's duration the converter hasn't put out yet: its
++  // decoder delay, which it drops from the start of a stream and puts out at
++  // the end.
++  int64_t held_frames_ = 0;
++
++  // Whether the converter put anything out since the stream started: only
++  // the first output's front trim counts the converter's delay.
++  bool output_started_ = false;
++
++  // Whether a front trim counted the converter's delay: the stream's timeline
++  // includes the delay, so what the end of the stream drains is past its end.
++  bool trim_counts_delay_ = false;
++
++  // Whether the last input buffer was trimmed at its end or dropped.
++  bool last_buffer_trimmed_ = false;
++
++  // The time info of packets whose fills put out nothing yet, for the next
++  // output: its timestamp and trims.
++  std::optional<AudioDiscardHelper::TimeInfo> carried_time_info_;
+ };
+ 
+ }  // namespace media
+diff --git media/mojo/services/gpu_mojo_media_client_mac.cc media/mojo/services/gpu_mojo_media_client_mac.cc
+index 1d1ec8a5dbba2ac4d45d822a8eaddc2b555ee922..9bfc1876bcb69e658691329ce2a51ba0632d4d51 100644
+--- media/mojo/services/gpu_mojo_media_client_mac.cc
++++ media/mojo/services/gpu_mojo_media_client_mac.cc
+@@ -32,6 +32,9 @@ class GpuMojoMediaClientMac final : public GpuMojoMediaClient {
+   std::optional<SupportedAudioDecoderConfigs>
+   GetPlatformSupportedAudioDecoderConfigs() final {
+     SupportedAudioDecoderConfigs audio_configs;
++    // AudioToolbox decodes every AAC profile: AAC-LC, HE-AAC and HE-AACv2
++    // (kUnknown) as well as xHE-AAC.
++    audio_configs.emplace_back(AudioCodec::kAAC, AudioCodecProfile::kUnknown);
+     audio_configs.emplace_back(AudioCodec::kAAC, AudioCodecProfile::kXHE_AAC);
+ #if BUILDFLAG(ENABLE_PLATFORM_AC3_EAC3_AUDIO)
+     audio_configs.emplace_back(AudioCodec::kAC3, AudioCodecProfile::kUnknown);

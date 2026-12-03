@@ -1,0 +1,1050 @@
+diff --git content/renderer/media/audio_decoder.cc content/renderer/media/audio_decoder.cc
+index bf0c1c3895434e9f78817ed62d36a7b5b650de8e..0999eb5bb9d9b946a4588d1c3f86198f00561b96 100644
+--- content/renderer/media/audio_decoder.cc
++++ content/renderer/media/audio_decoder.cc
+@@ -10,20 +10,39 @@
+ 
+ #include "base/compiler_specific.h"
+ #include "base/containers/span_writer.h"
++#include "base/functional/bind.h"
+ #include "base/logging.h"
+ #include "base/memory/ptr_util.h"
+ #include "base/metrics/histogram_functions.h"
+ #include "base/strings/string_util.h"
+ #include "base/strings/to_string.h"
+ #include "base/time/time.h"
++#include "build/build_config.h"
+ #include "media/base/audio_bus.h"
++#include "media/base/audio_decoder.h"
++#include "media/base/audio_decoder_config.h"
+ #include "media/base/audio_timestamp_helper.h"
+ #include "media/base/limits.h"
+ #include "media/filters/audio_file_reader.h"
+ #include "media/filters/in_memory_url_protocol.h"
+ #include "media/media_buildflags.h"
++#include "media/mojo/buildflags.h"
+ #include "third_party/blink/public/platform/web_audio_bus.h"
+ 
++#if BUILDFLAG(IS_MAC) && BUILDFLAG(ENABLE_MOJO_AUDIO_DECODER)
++#include "base/functional/callback_helpers.h"
++#include "base/task/sequenced_task_runner.h"
++#include "base/task/thread_pool.h"
++#include "media/base/media_util.h"
++#include "media/filters/blocking_audio_decoder.h"
++#include "media/mojo/clients/mojo_decoder_factory.h"
++#include "media/mojo/mojom/interface_factory.mojom.h"
++#include "mojo/public/cpp/bindings/pending_remote.h"
++#include "mojo/public/cpp/bindings/remote.h"
++#include "third_party/blink/public/common/thread_safe_browser_interface_broker_proxy.h"
++#include "third_party/blink/public/platform/platform.h"
++#endif
++
+ using media::AudioBus;
+ using media::AudioFileReader;
+ using media::InMemoryUrlProtocol;
+@@ -32,6 +51,65 @@ using blink::WebAudioBus;
+ 
+ namespace content {
+ 
++#if BUILDFLAG(ENABLE_FFMPEG)
++namespace {
++
++#if BUILDFLAG(IS_MAC) && BUILDFLAG(ENABLE_MOJO_AUDIO_DECODER)
++// The GPU process's audio decoder (AudioToolbox, the one <video> uses),
++// reached as WebCodecs reaches it: through the process's InterfaceFactory,
++// on a sequence of its own, since the caller blocks.
++std::unique_ptr<media::AudioDecoder> CreateGpuAudioDecoder() {
++  mojo::PendingRemote<media::mojom::InterfaceFactory> interface_factory;
++  blink::Platform::Current()->GetBrowserInterfaceBroker()->GetInterface(
++      interface_factory.InitWithNewPipeAndPassReceiver());
++  return std::make_unique<media::BlockingAudioDecoder>(
++      base::ThreadPool::CreateSequencedTaskRunner({}),
++      base::BindOnce(
++          [](mojo::PendingRemote<media::mojom::InterfaceFactory> pending) {
++            mojo::Remote<media::mojom::InterfaceFactory> factory(
++                std::move(pending));
++            auto media_log = std::make_unique<media::NullMediaLog>();
++            std::vector<std::unique_ptr<media::AudioDecoder>> decoders;
++            media::MojoDecoderFactory(factory.get())
++                .CreateAudioDecoders(
++                    base::SequencedTaskRunner::GetCurrentDefault(),
++                    media_log.get(), &decoders);
++            media::BlockingAudioDecoder::Created created;
++            if (decoders.empty()) {
++              return created;
++            }
++            created.decoder = std::move(decoders.front());
++            // The decoder lives on its own pipe; the factory and the log
++            // are kept for its lifetime, as WebCodecs keeps its factory.
++            created.keep_alive = base::ScopedClosureRunner(
++                base::DoNothingWithBoundArgs(std::move(factory),
++                                             std::move(media_log)));
++            return created;
++          },
++          std::move(interface_factory)));
++}
++#endif
++
++// The decoder for a codec FFmpeg has no decoder for, or null. AAC decodes
++// only through a platform decoder, so decodeAudioData() decodes it exactly
++// where one exists. A platform decoder that runs in this process is returned
++// here as it is (it must answer synchronously); one in another process sits
++// behind a media::BlockingAudioDecoder.
++std::unique_ptr<media::AudioDecoder> CreatePlatformDecoder(
++    const media::AudioDecoderConfig& config) {
++  if (config.codec() != media::AudioCodec::kAAC) {
++    return nullptr;
++  }
++#if BUILDFLAG(IS_MAC) && BUILDFLAG(ENABLE_MOJO_AUDIO_DECODER)
++  return CreateGpuAudioDecoder();
++#else
++  return nullptr;
++#endif
++}
++
++}  // namespace
++#endif  // BUILDFLAG(ENABLE_FFMPEG)
++
+ // Decode in-memory audio file data.
+ std::unique_ptr<blink::WebAudioBus> DecodeAudioFileData(
+     base::span<const char> data) {
+@@ -39,7 +117,8 @@ std::unique_ptr<blink::WebAudioBus> DecodeAudioFileData(
+   const base::TimeTicks start_time = base::TimeTicks::Now();
+ 
+   InMemoryUrlProtocol url_protocol(base::as_byte_span(data), false);
+-  auto reader = std::make_unique<AudioFileReader>(&url_protocol);
++  auto reader = std::make_unique<AudioFileReader>(
++      &url_protocol, base::BindRepeating(&CreatePlatformDecoder));
+   bool open_success = reader->Open();
+   base::UmaHistogramBoolean("Media.ContentAudioDecoder.CreateReaderSuccess",
+                             open_success);
+@@ -47,24 +126,28 @@ std::unique_ptr<blink::WebAudioBus> DecodeAudioFileData(
+     return nullptr;
+   }
+ 
+-  const size_t number_of_channels = reader->channels();
+-  const double sample_rate = reader->sample_rate();
+-
+   // Apply sanity checks to make sure crazy values aren't coming out of
+-  // FFmpeg.
+-  if (!number_of_channels ||
+-      number_of_channels > static_cast<size_t>(media::limits::kMaxChannels) ||
+-      sample_rate < media::limits::kMinSampleRate ||
+-      sample_rate > media::limits::kMaxSampleRate) {
++  // FFmpeg, before decoding and after: the first decoded buffer can change
++  // them.
++  const auto is_sane = [&reader] {
++    return reader->channels() > 0 &&
++           reader->channels() <= media::limits::kMaxChannels &&
++           reader->sample_rate() >= media::limits::kMinSampleRate &&
++           reader->sample_rate() <= media::limits::kMaxSampleRate;
++  };
++  if (!is_sane()) {
+     return nullptr;
+   }
+ 
+   std::vector<std::unique_ptr<AudioBus>> decoded_audio_packets;
+   const size_t number_of_frames = reader->Read(&decoded_audio_packets);
+-  if (number_of_frames == 0) {
++  if (number_of_frames == 0 || !is_sane()) {
+     return nullptr;
+   }
+ 
++  const size_t number_of_channels = reader->channels();
++  const double sample_rate = reader->sample_rate();
++
+   // Allocate and configure the output audio channel data and then
+   // copy the decoded data to the destination.
+   auto out = std::make_unique<WebAudioBus>();
+diff --git media/filters/BUILD.gn media/filters/BUILD.gn
+index 32d4130af9d5253d9a1a51f6fc43dbe7e695d534..93cacac48165a6c09bb5f8563645862cabfd8e51 100644
+--- media/filters/BUILD.gn
++++ media/filters/BUILD.gn
+@@ -58,6 +58,8 @@ source_set("filters") {
+     "audio_renderer_algorithm.h",
+     "audio_timestamp_validator.cc",
+     "audio_timestamp_validator.h",
++    "blocking_audio_decoder.cc",
++    "blocking_audio_decoder.h",
+     "chunk_demuxer.cc",
+     "chunk_demuxer.h",
+     "decoder_selector.cc",
+@@ -350,6 +352,7 @@ source_set("unit_tests") {
+     "audio_decoder_stream_unittest.cc",
+     "audio_renderer_algorithm_unittest.cc",
+     "audio_timestamp_validator_unittest.cc",
++    "blocking_audio_decoder_unittest.cc",
+     "chunk_demuxer_unittest.cc",
+     "decoder_selector_unittest.cc",
+     "decrypting_audio_decoder_unittest.cc",
+diff --git media/filters/audio_file_reader.cc media/filters/audio_file_reader.cc
+index 417eca755286529d9cbb8cf6bbfe725edf72f899..130e4da2d4ed8905d54531ef745ad486365bbfc2 100644
+--- media/filters/audio_file_reader.cc
++++ media/filters/audio_file_reader.cc
+@@ -45,8 +45,9 @@ static const int kAACRemainderFrameCount = 519;
+ 
+ }  // namespace
+ 
+-AudioFileReader::AudioFileReader(FFmpegURLProtocol* protocol)
+-    : protocol_(protocol) {}
++AudioFileReader::AudioFileReader(FFmpegURLProtocol* protocol,
++                                 CreateDecoderCB create_decoder_cb)
++    : protocol_(protocol), create_decoder_cb_(std::move(create_decoder_cb)) {}
+ 
+ AudioFileReader::~AudioFileReader() {
+   Close();
+@@ -74,10 +75,16 @@ bool AudioFileReader::OpenDecoder() {
+     return false;
+   }
+ 
++  if (create_decoder_cb_) {
++    decoder_ = create_decoder_cb_.Run(config);
++  }
++  // Only a callback's decoder may set the decoded format (see sample_rate()).
++  adopt_decoded_format_ = !!decoder_;
++
+   // Under a very specific set of circumstances, we can use the
+   // SymphoniaAudioDecoder.
+ #if BUILDFLAG(ENABLE_SYMPHONIA)
+-  if (SymphoniaAudioDecoder::IsCodecSupported(config.codec())) {
++  if (!decoder_ && SymphoniaAudioDecoder::IsCodecSupported(config.codec())) {
+     decoder_ = std::make_unique<SymphoniaAudioDecoder>(
+         nullptr, &media_log_,
+         SymphoniaAudioDecoder::ExecutionMode::kSynchronous);
+@@ -115,6 +122,10 @@ bool AudioFileReader::OpenDecoder() {
+                      &initialize_status),
+       base::BindRepeating(&AudioFileReader::OnOutput, base::Unretained(this)),
+       base::DoNothing());
++  channels_ = config.channels();
++  sample_rate_ = config.samples_per_second();
++  decoded_any_ = false;
++  decoder_lost_ = false;
+   config_ = std::move(config);
+   return initialize_status.value();
+ }
+@@ -201,6 +212,16 @@ size_t AudioFileReader::Read(
+     // Currently, we just ensure that the decode callback is ran, and not its
+     // success.
+     CHECK(flush_status.has_value());
++    decoder_lost_ |=
++        flush_status->code() == DecoderStatus::Codes::kDisconnected;
++  }
++
++  // A decoder that was lost (its process went away) says nothing about the
++  // file: fail rather than return part of it.
++  if (decoder_lost_) {
++    pending_output_buffer_ = nullptr;
++    decoded_audio_packets->clear();
++    return 0;
+   }
+ 
+   if (pending_output_buffer_) {
+@@ -323,16 +344,22 @@ void AudioFileReader::OnOutput(scoped_refptr<AudioBuffer> buffer) {
+     return;
+   }
+ 
++  // The first buffer sets the decoded format (see sample_rate()).
++  if (adopt_decoded_format_ && !decoded_any_) {
++    decoded_any_ = true;
++    channels_ = buffer->channel_count();
++    sample_rate_ = buffer->sample_rate();
++  }
++
+   // Ensure that there are no unsupported midstream configuration changes.
+   // We allow channel layout changes as long as the channel count remains the
+   // same, to handle cases where FFmpeg refines the layout during decoding.
+-  if (buffer->sample_rate() != config_->samples_per_second() ||
+-      buffer->channel_count() != config_->channels()) {
++  if (buffer->sample_rate() != sample_rate_ ||
++      buffer->channel_count() != channels_) {
+     DLOG(ERROR) << "Unsupported midstream configuration change! sample_rate="
+-                << buffer->sample_rate() << " (expected "
+-                << config_->samples_per_second()
++                << buffer->sample_rate() << " (expected " << sample_rate_
+                 << "), channels=" << buffer->channel_count() << " (expected "
+-                << config_->channels() << "\")";
++                << channels_ << "\")";
+ 
+     // This is an unrecoverable error, so bail out.  We'll return
+     // whatever we've decoded up to this point.
+@@ -463,6 +490,7 @@ bool AudioFileReader::DecodePacket(const ScopedAVPacket& packet) {
+       base::BindOnce([](std::optional<DecoderStatus>& decode_status,
+                         DecoderStatus status) { decode_status = status; },
+                      std::ref(decode_status)));
++  decoder_lost_ |= decode_status->code() == DecoderStatus::Codes::kDisconnected;
+   return decode_status->is_ok();
+ }
+ 
+diff --git media/filters/audio_file_reader.h media/filters/audio_file_reader.h
+index 99e6f506cfbb5a9c1f5d2342513aa7dc784f7399..bcb124a407ab171785de094ba4b549f67ff441ce 100644
+--- media/filters/audio_file_reader.h
++++ media/filters/audio_file_reader.h
+@@ -9,6 +9,7 @@
+ #include <memory>
+ #include <vector>
+ 
++#include "base/functional/callback.h"
+ #include "base/memory/raw_ptr.h"
+ #include "media/base/media_export.h"
+ #include "media/base/media_util.h"
+@@ -33,10 +34,18 @@ class ScopedAVPacket;
+ 
+ class MEDIA_EXPORT AudioFileReader {
+  public:
++  // Returns a decoder for `config` that answers synchronously, as
++  // FFmpegAudioDecoder's kSynchronous mode does, or null to decode it the
++  // default way.
++  using CreateDecoderCB = base::RepeatingCallback<std::unique_ptr<AudioDecoder>(
++      const AudioDecoderConfig& config)>;
++
+   // Audio file data will be read using the given protocol.
+   // The AudioFileReader does not take ownership of `protocol` and
+-  // simply maintains a weak reference to it.
+-  explicit AudioFileReader(FFmpegURLProtocol* protocol);
++  // simply maintains a weak reference to it. `create_decoder_cb`, if set, is
++  // asked first for every stream's decoder.
++  explicit AudioFileReader(FFmpegURLProtocol* protocol,
++                           CreateDecoderCB create_decoder_cb = {});
+ 
+   AudioFileReader(const AudioFileReader&) = delete;
+   AudioFileReader& operator=(const AudioFileReader&) = delete;
+@@ -61,9 +70,11 @@ class MEDIA_EXPORT AudioFileReader {
+               int packets_to_read = std::numeric_limits<int>::max());
+ 
+   // These methods can be called once Open() has been called and `config_` has
+-  // been populated.
+-  int channels() const { return config_->channels(); }
+-  int sample_rate() const { return config_->samples_per_second(); }
++  // been populated. With a decoder from `create_decoder_cb`, the first decoded
++  // buffer can change them: an AAC stream that signals SBR or PS only in its
++  // bitstream reports its core rate and channels until it is decoded.
++  int channels() const { return channels_; }
++  int sample_rate() const { return sample_rate_; }
+ 
+   // Returns true if (an estimated) duration of the audio data is
+   // known.  Must be called after Open();
+@@ -112,6 +123,15 @@ class MEDIA_EXPORT AudioFileReader {
+   std::unique_ptr<AVCodecContext, ScopedPtrAVFreeContext> codec_context_;
+ 
+   raw_ptr<FFmpegURLProtocol, DanglingUntriaged> protocol_;
++  const CreateDecoderCB create_decoder_cb_;
++
++  // The decoded format: `config_`'s until the first decoded buffer.
++  int channels_ = 0;
++  int sample_rate_ = 0;
++  bool decoded_any_ = false;
++  bool adopt_decoded_format_ = false;
++  // Set when the decoder reports its connection lost.
++  bool decoder_lost_ = false;
+ 
+   // Set once the demuxer is opened.
+   std::optional<int> stream_index_;
+diff --git media/filters/audio_file_reader_unittest.cc media/filters/audio_file_reader_unittest.cc
+index 835040b36858ee559a21b9252c6b10e5b86d381d..1d71eddce8a7a292040ef9b927ffcab18cb13282 100644
+--- media/filters/audio_file_reader_unittest.cc
++++ media/filters/audio_file_reader_unittest.cc
+@@ -5,14 +5,18 @@
+ #include "media/filters/audio_file_reader.h"
+ 
+ #include <memory>
++#include <optional>
+ #include <string_view>
+ 
+ #include "base/strings/string_number_conversions.h"
++#include "base/test/bind.h"
+ #include "base/test/scoped_feature_list.h"
+ #include "base/time/time.h"
+ #include "build/build_config.h"
+ #include "crypto/hash.h"
++#include "media/base/audio_buffer.h"
+ #include "media/base/audio_bus.h"
++#include "media/base/audio_decoder.h"
+ #include "media/base/audio_hash.h"
+ #include "media/base/decoder_buffer.h"
+ #include "media/base/media_log.h"
+@@ -276,7 +280,107 @@ TEST_P(AudioFileReaderTest, ReproMinimalMP3) {
+           base::Microseconds(2220409), 97921, 97391);
+ }
+ 
++// Answers inline and decodes every buffer to 2048 frames of stereo silence at
++// twice the stream's rate, as HE-AAC v2 does when the stream signals its SBR
++// and PS layers only in the bitstream.
++class FakeHeAacDecoder : public AudioDecoder {
++ public:
++  // Reports its connection lost at buffer `disconnect_at`, if set.
++  explicit FakeHeAacDecoder(std::optional<int> disconnect_at = std::nullopt)
++      : disconnect_at_(disconnect_at) {}
++
++  void Initialize(const AudioDecoderConfig& config,
++                  CdmContext* cdm_context,
++                  InitCB init_cb,
++                  const OutputCB& output_cb,
++                  const WaitingCB& waiting_cb) override {
++    sample_rate_ = config.samples_per_second() * 2;
++    output_cb_ = output_cb;
++    std::move(init_cb).Run(DecoderStatus::Codes::kOk);
++  }
++
++  void Decode(scoped_refptr<DecoderBuffer> buffer,
++              DecodeCB decode_cb) override {
++    if (decoded_++ == disconnect_at_) {
++      std::move(decode_cb).Run(DecoderStatus::Codes::kDisconnected);
++      return;
++    }
++    if (!buffer->end_of_stream()) {
++      output_cb_.Run(AudioBuffer::CreateEmptyBuffer(
++          CHANNEL_LAYOUT_STEREO, 2, sample_rate_, 2048, buffer->timestamp()));
++    }
++    std::move(decode_cb).Run(DecoderStatus::Codes::kOk);
++  }
++
++  void Reset(base::OnceClosure closure) override { std::move(closure).Run(); }
++
++  AudioDecoderType GetDecoderType() const override {
++    return AudioDecoderType::kTesting;
++  }
++
++ private:
++  const std::optional<int> disconnect_at_;
++  int decoded_ = 0;
++  int sample_rate_ = 0;
++  OutputCB output_cb_;
++};
++
++TEST_P(AudioFileReaderTest, DecoderCallbackReturningNullDecodesAsBefore) {
++  data_ = ReadTestDataFile("sfx.mp3");
++  protocol_ = std::make_unique<InMemoryUrlProtocol>(*data_, false);
++  int asked = 0;
++  reader_ = std::make_unique<AudioFileReader>(
++      protocol_.get(),
++      base::BindLambdaForTesting(
++          [&](const AudioDecoderConfig&) -> std::unique_ptr<AudioDecoder> {
++            ++asked;
++            return nullptr;
++          }));
++  ASSERT_TRUE(reader_->Open());
++  EXPECT_EQ(asked, 1);
++  std::vector<std::unique_ptr<AudioBus>> decoded_audio_packets;
++  EXPECT_GT(reader_->Read(&decoded_audio_packets), 0u);
++}
++
+ #if BUILDFLAG(USE_PROPRIETARY_CODECS)
++TEST_P(AudioFileReaderTest, AAC_DecoderCallbackSetsTheDecodedFormat) {
++  data_ = ReadTestDataFile("sfx.adts");
++  protocol_ = std::make_unique<InMemoryUrlProtocol>(*data_, false);
++  reader_ = std::make_unique<AudioFileReader>(
++      protocol_.get(),
++      base::BindLambdaForTesting([](const AudioDecoderConfig& config)
++                                     -> std::unique_ptr<AudioDecoder> {
++        EXPECT_EQ(config.codec(), AudioCodec::kAAC);
++        return std::make_unique<FakeHeAacDecoder>();
++      }));
++  ASSERT_TRUE(reader_->Open());
++  EXPECT_EQ(reader_->sample_rate(), 44100);
++  EXPECT_EQ(reader_->channels(), 1);
++
++  std::vector<std::unique_ptr<AudioBus>> decoded_audio_packets;
++  EXPECT_GT(reader_->Read(&decoded_audio_packets), 0u);
++  EXPECT_EQ(reader_->sample_rate(), 88200);
++  EXPECT_EQ(reader_->channels(), 2);
++  for (const auto& packet : decoded_audio_packets) {
++    EXPECT_EQ(packet->channels(), 2);
++  }
++}
++
++TEST_P(AudioFileReaderTest, AAC_LostDecoderFailsTheRead) {
++  data_ = ReadTestDataFile("sfx.adts");
++  protocol_ = std::make_unique<InMemoryUrlProtocol>(*data_, false);
++  reader_ = std::make_unique<AudioFileReader>(
++      protocol_.get(),
++      base::BindLambdaForTesting(
++          [](const AudioDecoderConfig&) -> std::unique_ptr<AudioDecoder> {
++            return std::make_unique<FakeHeAacDecoder>(/*disconnect_at=*/3);
++          }));
++  ASSERT_TRUE(reader_->Open());
++  std::vector<std::unique_ptr<AudioBus>> decoded_audio_packets;
++  EXPECT_EQ(reader_->Read(&decoded_audio_packets), 0u);
++  EXPECT_TRUE(decoded_audio_packets.empty());
++}
++
+ TEST_P(AudioFileReaderTest, AAC) {
+   RunTest("sfx.m4a", "0.79,2.31,4.15,4.92,4.04,1.44,", 1, 44100,
+           base::Microseconds(347665), 15333, 12701);
+diff --git media/filters/blocking_audio_decoder.cc media/filters/blocking_audio_decoder.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..1d07f609d0da8b42f70dd42ab8c43b872a979efa
+--- /dev/null
++++ media/filters/blocking_audio_decoder.cc
+@@ -0,0 +1,243 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "media/filters/blocking_audio_decoder.h"
++
++#include <optional>
++#include <utility>
++#include <vector>
++
++#include "base/check.h"
++#include "base/containers/queue.h"
++#include "base/functional/bind.h"
++#include "base/memory/ref_counted.h"
++#include "base/synchronization/condition_variable.h"
++#include "base/synchronization/lock.h"
++#include "base/task/sequenced_task_runner.h"
++#include "base/thread_annotations.h"
++#include "base/time/time.h"
++#include "media/base/audio_buffer.h"
++#include "media/base/decoder_buffer.h"
++
++namespace media {
++
++namespace {
++
++// Enough queued buffers to keep the decoder busy between the caller's turns,
++// few enough that an early error stops the caller soon.
++constexpr size_t kMaxQueued = 8;
++// The caller is woken to queue more once this few are left.
++constexpr size_t kRefillAt = kMaxQueued / 2;
++// A decoder that doesn't answer for this long is taken as lost.
++constexpr base::TimeDelta kMaxWait = base::Seconds(30);
++
++}  // namespace
++
++// Owns the decoder on its sequence and the state both sides read.
++class BlockingAudioDecoder::Core
++    : public base::RefCountedThreadSafe<BlockingAudioDecoder::Core> {
++ public:
++  // The caller's side.
++
++  DecoderStatus WaitForInit() {
++    base::AutoLock lock(lock_);
++    const base::TimeTicks deadline = base::TimeTicks::Now() + kMaxWait;
++    while (!init_status_ && WaitUntil(deadline)) {
++    }
++    return init_status_ ? *init_status_ : error_;
++  }
++
++  void AddUnfinished() {
++    base::AutoLock lock(lock_);
++    ++unfinished_;
++  }
++
++  DecoderStatus Wait(size_t max_unfinished,
++                     std::vector<scoped_refptr<AudioBuffer>>* outputs) {
++    base::AutoLock lock(lock_);
++    const base::TimeTicks deadline = base::TimeTicks::Now() + kMaxWait;
++    while (unfinished_ > max_unfinished && error_.is_ok() &&
++           WaitUntil(deadline)) {
++    }
++    outputs->swap(outputs_);
++    return error_;
++  }
++
++  // The decoder's side.
++
++  void Initialize(CreateCB create_cb, const AudioDecoderConfig& config) {
++    Created created = std::move(create_cb).Run();
++    decoder_ = std::move(created.decoder);
++    keep_alive_ = std::move(created.keep_alive);
++    if (!decoder_) {
++      OnInitialized(DecoderStatus::Codes::kUnsupportedCodec);
++      return;
++    }
++    decoder_->Initialize(
++        config, /*cdm_context=*/nullptr,
++        base::BindOnce(&Core::OnInitialized, base::RetainedRef(this)),
++        base::BindRepeating(&Core::OnOutput, base::RetainedRef(this)),
++        base::DoNothing());
++  }
++
++  void Enqueue(scoped_refptr<DecoderBuffer> buffer) {
++    queue_.push(std::move(buffer));
++    DecodeNext();
++  }
++
++  void Destroy() {
++    // Drops the decoder's callbacks, and with them their references to this.
++    decoder_.reset();
++    keep_alive_.RunAndReset();
++  }
++
++ private:
++  friend class base::RefCountedThreadSafe<Core>;
++  ~Core() = default;
++
++  // Waits for a change; past `deadline`, records the decoder as lost and
++  // returns false.
++  bool WaitUntil(base::TimeTicks deadline) EXCLUSIVE_LOCKS_REQUIRED(lock_) {
++    const base::TimeDelta left = deadline - base::TimeTicks::Now();
++    if (left.is_positive()) {
++      cv_.TimedWait(left);
++      return true;
++    }
++    if (error_.is_ok()) {
++      error_ = DecoderStatus::Codes::kDisconnected;
++    }
++    return false;
++  }
++
++  void DecodeNext() {
++    while (!decoding_ && !queue_.empty()) {
++      scoped_refptr<DecoderBuffer> buffer = std::move(queue_.front());
++      queue_.pop();
++      if (failed_ || !decoder_) {
++        Finish(DecoderStatus::Codes::kAborted);
++        continue;
++      }
++      decoding_ = true;
++      decoder_->Decode(std::move(buffer), base::BindOnce(&Core::OnDecoded,
++                                                         base::RetainedRef(this)));
++    }
++  }
++
++  void OnInitialized(DecoderStatus status) {
++    // A decoder that didn't initialize decodes nothing.
++    failed_ = !status.is_ok();
++    base::AutoLock lock(lock_);
++    if (failed_) {
++      error_ = status;
++    }
++    init_status_ = std::move(status);
++    cv_.Broadcast();
++  }
++
++  void OnOutput(scoped_refptr<AudioBuffer> buffer) {
++    base::AutoLock lock(lock_);
++    outputs_.push_back(std::move(buffer));
++  }
++
++  void OnDecoded(DecoderStatus status) {
++    decoding_ = false;
++    Finish(std::move(status));
++    DecodeNext();
++  }
++
++  void Finish(DecoderStatus status) {
++    const bool error =
++        !status.is_ok() && status.code() != DecoderStatus::Codes::kAborted;
++    failed_ |= error;
++    base::AutoLock lock(lock_);
++    if (error && error_.is_ok()) {
++      error_ = std::move(status);
++    }
++    --unfinished_;
++    if (error || unfinished_ <= kRefillAt) {
++      cv_.Broadcast();
++    }
++  }
++
++  base::Lock lock_;
++  base::ConditionVariable cv_{&lock_};
++  std::optional<DecoderStatus> init_status_ GUARDED_BY(lock_);
++  std::vector<scoped_refptr<AudioBuffer>> outputs_ GUARDED_BY(lock_);
++  size_t unfinished_ GUARDED_BY(lock_) = 0;
++  DecoderStatus error_ GUARDED_BY(lock_) = DecoderStatus::Codes::kOk;
++
++  // Used only on the decoder's sequence. `keep_alive_` outlives `decoder_`.
++  base::ScopedClosureRunner keep_alive_;
++  std::unique_ptr<AudioDecoder> decoder_;
++  base::queue<scoped_refptr<DecoderBuffer>> queue_;
++  bool decoding_ = false;
++  bool failed_ = false;
++};
++
++BlockingAudioDecoder::Created::Created() = default;
++BlockingAudioDecoder::Created::Created(Created&&) = default;
++BlockingAudioDecoder::Created& BlockingAudioDecoder::Created::operator=(
++    Created&&) = default;
++BlockingAudioDecoder::Created::~Created() = default;
++
++BlockingAudioDecoder::BlockingAudioDecoder(
++    scoped_refptr<base::SequencedTaskRunner> task_runner,
++    CreateCB create_cb)
++    : task_runner_(std::move(task_runner)),
++      create_cb_(std::move(create_cb)),
++      core_(base::MakeRefCounted<Core>()) {}
++
++BlockingAudioDecoder::~BlockingAudioDecoder() {
++  task_runner_->PostTask(FROM_HERE, base::BindOnce(&Core::Destroy, core_));
++}
++
++void BlockingAudioDecoder::Initialize(const AudioDecoderConfig& config,
++                                      CdmContext* cdm_context,
++                                      InitCB init_cb,
++                                      const OutputCB& output_cb,
++                                      const WaitingCB& waiting_cb) {
++  DCHECK(!task_runner_->RunsTasksInCurrentSequence());
++  if (!create_cb_ || config.is_encrypted()) {
++    std::move(init_cb).Run(DecoderStatus::Codes::kUnsupportedConfig);
++    return;
++  }
++  output_cb_ = output_cb;
++  task_runner_->PostTask(FROM_HERE,
++                         base::BindOnce(&Core::Initialize, core_,
++                                        std::move(create_cb_), config));
++  std::move(init_cb).Run(core_->WaitForInit());
++}
++
++void BlockingAudioDecoder::Decode(scoped_refptr<DecoderBuffer> buffer,
++                                  DecodeCB decode_cb) {
++  DCHECK(!task_runner_->RunsTasksInCurrentSequence());
++  const bool end_of_stream = buffer->end_of_stream();
++  core_->AddUnfinished();
++  task_runner_->PostTask(
++      FROM_HERE, base::BindOnce(&Core::Enqueue, core_, std::move(buffer)));
++  std::move(decode_cb).Run(WaitAndDeliver(end_of_stream ? 0 : kMaxQueued));
++}
++
++void BlockingAudioDecoder::Reset(base::OnceClosure closure) {
++  // Nothing calls Reset() mid-stream on a reader's decoder: finish what is
++  // queued and drop its outputs.
++  std::vector<scoped_refptr<AudioBuffer>> outputs;
++  core_->Wait(0, &outputs);
++  std::move(closure).Run();
++}
++
++AudioDecoderType BlockingAudioDecoder::GetDecoderType() const {
++  return AudioDecoderType::kUnknown;
++}
++
++DecoderStatus BlockingAudioDecoder::WaitAndDeliver(size_t max_unfinished) {
++  std::vector<scoped_refptr<AudioBuffer>> outputs;
++  DecoderStatus status = core_->Wait(max_unfinished, &outputs);
++  for (auto& output : outputs) {
++    output_cb_.Run(std::move(output));
++  }
++  return status;
++}
++
++}  // namespace media
+diff --git media/filters/blocking_audio_decoder.h media/filters/blocking_audio_decoder.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..4cc77390ceaadb7028596fcaeb59b066851fa475
+--- /dev/null
++++ media/filters/blocking_audio_decoder.h
+@@ -0,0 +1,82 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef MEDIA_FILTERS_BLOCKING_AUDIO_DECODER_H_
++#define MEDIA_FILTERS_BLOCKING_AUDIO_DECODER_H_
++
++#include <memory>
++
++#include "base/functional/callback.h"
++#include "base/functional/callback_helpers.h"
++#include "base/memory/scoped_refptr.h"
++#include "media/base/audio_decoder.h"
++#include "media/base/media_export.h"
++
++namespace base {
++class SequencedTaskRunner;
++}  // namespace base
++
++namespace media {
++
++// Runs an AudioDecoder that answers asynchronously on its own sequence behind
++// the synchronous calls AudioFileReader makes: Initialize() blocks until the
++// decoder answers, and Decode() queues the buffer and blocks only
++// while too many are queued, or, for the end of stream buffer, until every
++// buffer is decoded. Outputs and errors reach the caller on its own thread,
++// from within Decode(); an error is reported by the Decode() call after it
++// happened, and every later one. A decoder that stops answering for 30 s is
++// reported as kDisconnected, as a lost connection is.
++//
++// The caller's sequence must allow blocking and base sync primitives, and
++// must not be one the decoder waits on.
++class MEDIA_EXPORT BlockingAudioDecoder final : public AudioDecoder {
++ public:
++  struct MEDIA_EXPORT Created {
++    Created();
++    Created(Created&&);
++    Created& operator=(Created&&);
++    ~Created();
++
++    // Null when there is no decoder for the config.
++    std::unique_ptr<AudioDecoder> decoder;
++    // Destroyed after `decoder`, on the decoder's sequence: what the decoder
++    // needs kept alive, such as the connection that created it.
++    base::ScopedClosureRunner keep_alive;
++  };
++  // Runs on `task_runner`.
++  using CreateCB = base::OnceCallback<Created()>;
++
++  BlockingAudioDecoder(scoped_refptr<base::SequencedTaskRunner> task_runner,
++                       CreateCB create_cb);
++  BlockingAudioDecoder(const BlockingAudioDecoder&) = delete;
++  BlockingAudioDecoder& operator=(const BlockingAudioDecoder&) = delete;
++  ~BlockingAudioDecoder() override;
++
++  // AudioDecoder implementation.
++  void Initialize(const AudioDecoderConfig& config,
++                  CdmContext* cdm_context,
++                  InitCB init_cb,
++                  const OutputCB& output_cb,
++                  const WaitingCB& waiting_cb) override;
++  void Decode(scoped_refptr<DecoderBuffer> buffer, DecodeCB decode_cb) override;
++  void Reset(base::OnceClosure closure) override;
++  AudioDecoderType GetDecoderType() const override;
++
++ private:
++  class Core;
++
++  // Blocks until at most `max_unfinished` buffers are queued or decoding,
++  // then hands the outputs decoded so far to `output_cb_`. Returns the first
++  // decode error, or kOk.
++  DecoderStatus WaitAndDeliver(size_t max_unfinished);
++
++  const scoped_refptr<base::SequencedTaskRunner> task_runner_;
++  CreateCB create_cb_;
++  scoped_refptr<Core> core_;
++  OutputCB output_cb_;
++};
++
++}  // namespace media
++
++#endif  // MEDIA_FILTERS_BLOCKING_AUDIO_DECODER_H_
+diff --git media/filters/blocking_audio_decoder_unittest.cc media/filters/blocking_audio_decoder_unittest.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..708ffb0c49e98f0d799d9a5d6bfaeca523e1cbe4
+--- /dev/null
++++ media/filters/blocking_audio_decoder_unittest.cc
+@@ -0,0 +1,191 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "media/filters/blocking_audio_decoder.h"
++
++#include <memory>
++#include <optional>
++#include <vector>
++
++#include "base/functional/bind.h"
++#include "base/functional/callback_helpers.h"
++#include "base/memory/scoped_refptr.h"
++#include "base/task/sequenced_task_runner.h"
++#include "base/task/thread_pool.h"
++#include "base/test/task_environment.h"
++#include "base/test/test_future.h"
++#include "base/time/time.h"
++#include "media/base/audio_buffer.h"
++#include "media/base/channel_layout.h"
++#include "media/base/decoder_buffer.h"
++#include "media/base/test_helpers.h"
++#include "testing/gtest/include/gtest/gtest.h"
++
++namespace media {
++
++namespace {
++
++// Answers every call from a posted task, as a decoder in another process does,
++// with one output per buffer.
++class FakeAsyncDecoder : public AudioDecoder {
++ public:
++  explicit FakeAsyncDecoder(std::optional<int> fail_at) : fail_at_(fail_at) {}
++
++  void Initialize(const AudioDecoderConfig& config,
++                  CdmContext* cdm_context,
++                  InitCB init_cb,
++                  const OutputCB& output_cb,
++                  const WaitingCB& waiting_cb) override {
++    output_cb_ = output_cb;
++    base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
++        FROM_HERE,
++        base::BindOnce(std::move(init_cb), DecoderStatus::Codes::kOk));
++  }
++
++  void Decode(scoped_refptr<DecoderBuffer> buffer,
++              DecodeCB decode_cb) override {
++    const int index = decoded_++;
++    if (index == fail_at_) {
++      base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
++          FROM_HERE,
++          base::BindOnce(std::move(decode_cb), DecoderStatus::Codes::kFailed));
++      return;
++    }
++    if (!buffer->end_of_stream()) {
++      base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
++          FROM_HERE,
++          base::BindOnce(output_cb_,
++                         AudioBuffer::CreateEmptyBuffer(
++                             CHANNEL_LAYOUT_STEREO, 2, 44100, 1024,
++                             buffer->timestamp())));
++    }
++    base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
++        FROM_HERE,
++        base::BindOnce(std::move(decode_cb), DecoderStatus::Codes::kOk));
++  }
++
++  void Reset(base::OnceClosure closure) override {
++    base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
++        FROM_HERE, std::move(closure));
++  }
++
++  AudioDecoderType GetDecoderType() const override {
++    return AudioDecoderType::kTesting;
++  }
++
++ private:
++  const std::optional<int> fail_at_;
++  int decoded_ = 0;
++  OutputCB output_cb_;
++};
++
++class BlockingAudioDecoderTest : public testing::Test {
++ protected:
++  std::unique_ptr<BlockingAudioDecoder> Create(
++      bool with_decoder,
++      std::optional<int> fail_at = std::nullopt,
++      bool* keep_alive_released = nullptr) {
++    return std::make_unique<BlockingAudioDecoder>(
++        task_runner_, base::BindOnce(
++                          [](bool with_decoder, std::optional<int> fail_at,
++                             bool* released) {
++                            BlockingAudioDecoder::Created created;
++                            if (with_decoder) {
++                              created.decoder =
++                                  std::make_unique<FakeAsyncDecoder>(fail_at);
++                            }
++                            if (released) {
++                              created.keep_alive = base::ScopedClosureRunner(
++                                  base::BindOnce([](bool* released) {
++                                    *released = true;
++                                  }, released));
++                            }
++                            return created;
++                          },
++                          with_decoder, fail_at, keep_alive_released));
++  }
++
++  DecoderStatus Initialize(BlockingAudioDecoder* decoder) {
++    base::test::TestFuture<DecoderStatus> status;
++    decoder->Initialize(
++        TestAudioConfig::Normal(), nullptr, status.GetCallback(),
++        base::BindRepeating(&BlockingAudioDecoderTest::OnOutput,
++                            base::Unretained(this)),
++        base::DoNothing());
++    // Initialize() answers before it returns.
++    EXPECT_TRUE(status.IsReady());
++    return status.Take();
++  }
++
++  DecoderStatus Decode(BlockingAudioDecoder* decoder,
++                       scoped_refptr<DecoderBuffer> buffer) {
++    base::test::TestFuture<DecoderStatus> status;
++    decoder->Decode(std::move(buffer), status.GetCallback());
++    // Decode() answers before it returns.
++    EXPECT_TRUE(status.IsReady());
++    return status.Take();
++  }
++
++  static scoped_refptr<DecoderBuffer> Buffer(int index) {
++    auto buffer = base::MakeRefCounted<DecoderBuffer>(16);
++    buffer->set_timestamp(base::Milliseconds(index));
++    return buffer;
++  }
++
++  void OnOutput(scoped_refptr<AudioBuffer> buffer) {
++    outputs_.push_back(std::move(buffer));
++  }
++
++  base::test::TaskEnvironment task_environment_;
++  scoped_refptr<base::SequencedTaskRunner> task_runner_ =
++      base::ThreadPool::CreateSequencedTaskRunner({});
++  std::vector<scoped_refptr<AudioBuffer>> outputs_;
++};
++
++TEST_F(BlockingAudioDecoderTest, DeliversEveryOutputInOrderByEndOfStream) {
++  auto decoder = Create(/*with_decoder=*/true);
++  ASSERT_TRUE(Initialize(decoder.get()).is_ok());
++
++  constexpr int kBuffers = 40;
++  for (int i = 0; i < kBuffers; ++i) {
++    EXPECT_TRUE(Decode(decoder.get(), Buffer(i)).is_ok());
++  }
++  EXPECT_TRUE(Decode(decoder.get(), DecoderBuffer::CreateEOSBuffer()).is_ok());
++
++  ASSERT_EQ(outputs_.size(), static_cast<size_t>(kBuffers));
++  for (int i = 0; i < kBuffers; ++i) {
++    EXPECT_EQ(outputs_[i]->timestamp(), base::Milliseconds(i));
++  }
++}
++
++TEST_F(BlockingAudioDecoderTest, NoDecoderFailsInitialize) {
++  auto decoder = Create(/*with_decoder=*/false);
++  EXPECT_EQ(Initialize(decoder.get()).code(),
++            DecoderStatus::Codes::kUnsupportedCodec);
++}
++
++TEST_F(BlockingAudioDecoderTest, ReportsADecodeErrorFromThenOn) {
++  auto decoder = Create(/*with_decoder=*/true, /*fail_at=*/2);
++  ASSERT_TRUE(Initialize(decoder.get()).is_ok());
++  for (int i = 0; i < 4; ++i) {
++    Decode(decoder.get(), Buffer(i));
++  }
++  EXPECT_EQ(Decode(decoder.get(), DecoderBuffer::CreateEOSBuffer()).code(),
++            DecoderStatus::Codes::kFailed);
++  EXPECT_LE(outputs_.size(), 2u);
++}
++
++TEST_F(BlockingAudioDecoderTest, ReleasesKeepAliveOnTheDecoderSequence) {
++  bool released = false;
++  auto decoder =
++      Create(/*with_decoder=*/true, /*fail_at=*/std::nullopt, &released);
++  ASSERT_TRUE(Initialize(decoder.get()).is_ok());
++  decoder.reset();
++  task_environment_.RunUntilIdle();
++  EXPECT_TRUE(released);
++}
++
++}  // namespace
++
++}  // namespace media
+diff --git media/filters/ffmpeg_audio_decoder.cc media/filters/ffmpeg_audio_decoder.cc
+index 729c35f9fe195c116fa852c4045462abcd351c9c..84725f4cd8fd159064ae19a30abd89940478e236 100644
+--- media/filters/ffmpeg_audio_decoder.cc
++++ media/filters/ffmpeg_audio_decoder.cc
+@@ -154,12 +154,11 @@ void FFmpegAudioDecoder::Initialize(const AudioDecoderConfig& config,
+     return;
+   }
+ 
+-  // TODO(dalecurtis): Remove this if ffmpeg ever gets xHE-AAC support.
+-  if (config.profile() == AudioCodecProfile::kXHE_AAC) {
++  // FFmpeg is built without an AAC decoder: AAC decodes only through a
++  // platform decoder.
++  if (config.codec() == AudioCodec::kAAC) {
+     std::move(bound_init_cb)
+-        .Run(DecoderStatus(DecoderStatus::Codes::kUnsupportedProfile)
+-                 .WithData("decoder", "FFmpegAudioDecoder")
+-                 .WithData("profile", config.profile()));
++        .Run(DecoderStatus(DecoderStatus::Codes::kUnsupportedCodec));
+     return;
+   }
+ 
+diff --git third_party/blink/renderer/modules/webaudio/base_audio_context.cc third_party/blink/renderer/modules/webaudio/base_audio_context.cc
+index c5756bd985d6983784a311b937557e585df5946f..7efd43b91309007ce4c138a1244626adb23642f2 100644
+--- third_party/blink/renderer/modules/webaudio/base_audio_context.cc
++++ third_party/blink/renderer/modules/webaudio/base_audio_context.cc
+@@ -26,6 +26,7 @@
+ #include "third_party/blink/renderer/modules/webaudio/base_audio_context.h"
+ 
+ #include "base/metrics/histogram_functions.h"
++#include "base/task/task_traits.h"
+ #include "build/build_config.h"
+ #include "media/base/audio_bus.h"
+ #include "third_party/blink/public/mojom/devtools/console_message.mojom-blink.h"
+@@ -430,8 +431,9 @@ ScriptPromise<AudioBuffer> BaseAudioContext::decodeAudioData(
+     // on the main thread.  Must not modify any of the parameters except
+     // `audio_data_contents`.  They are used to associate this decoding instance
+     // with the caller to process the decoding appropriately when finished.
++    // The decode may wait on a decoder in another process.
+     worker_pool::PostTask(
+-        FROM_HERE,
++        FROM_HERE, {base::MayBlock(), base::WithBaseSyncPrimitives()},
+         CrossThreadBindOnce(
+             &DecodeOnBackgroundThread, std::move(audio_data_contents),
+             sampleRate(), MakeCrossThreadHandle(success_callback),

@@ -1,0 +1,68 @@
+diff --git libavformat/aacdec.c libavformat/aacdec.c
+index 7968e52c3aa945926e05ad41280808ed5c5df319..4221bf3b4118b906fdd410d504a817e8188fd970 100644
+--- libavformat/aacdec.c
++++ libavformat/aacdec.c
+@@ -22,6 +22,8 @@
+ 
+ #include "libavutil/avassert.h"
+ #include "libavutil/intreadwrite.h"
++#include "libavutil/mem.h"
++#include "libavcodec/adts_header.h"
+ #include "avformat.h"
+ #include "avio_internal.h"
+ #include "demux.h"
+@@ -104,6 +106,43 @@ static int adts_aac_resync(AVFormatContext *s)
+     return 0;
+ }
+ 
++static int adts_aac_read_stream_params(AVFormatContext *s, AVStream *st)
++{
++    uint8_t buf[AV_AAC_ADTS_HEADER_SIZE + AV_INPUT_BUFFER_PADDING_SIZE] = { 0 };
++    AACADTSHeaderInfo *hdr = NULL;
++    AVCodecParameters *par = st->codecpar;
++    int64_t pos = avio_tell(s->pb);
++    int ret, channels;
++
++    ret = ffio_ensure_seekback(s->pb, AV_AAC_ADTS_HEADER_SIZE);
++    if (ret < 0)
++        return ret;
++    ret = avio_read(s->pb, buf, AV_AAC_ADTS_HEADER_SIZE);
++    if (avio_seek(s->pb, pos, SEEK_SET) < 0)
++        return AVERROR(EIO);
++    if (ret != AV_AAC_ADTS_HEADER_SIZE ||
++        avpriv_adts_header_parse(&hdr, buf, AV_AAC_ADTS_HEADER_SIZE) < 0)
++        return 0;
++
++    // Without an AAC decoder nothing else fills these in, so a raw ADTS
++    // stream would reach the application with no rate, layout,
++    // AudioSpecificConfig or frame size (which its packet timestamps are
++    // interpolated from). A channel configuration of 0 is signalled in the
++    // bitstream (PCE) and is left for a decoder.
++    par->sample_rate = hdr->sample_rate;
++    par->frame_size = hdr->samples;
++    channels = hdr->chan_config == 7 ? 8 : hdr->chan_config;
++    if (channels)
++        av_channel_layout_default(&par->ch_layout, channels);
++    if (!par->extradata && hdr->chan_config &&
++        (ret = ff_alloc_extradata(par, 2)) >= 0) {
++        par->extradata[0] = hdr->object_type << 3 | hdr->sampling_index >> 1;
++        par->extradata[1] = (hdr->sampling_index & 1) << 7 | hdr->chan_config << 3;
++    }
++    av_free(hdr);
++    return ret < 0 ? ret : 0;
++}
++
+ static int adts_aac_read_header(AVFormatContext *s)
+ {
+     AVStream *st;
+@@ -129,6 +168,10 @@ static int adts_aac_read_header(AVFormatContext *s)
+     if (ret < 0)
+         return ret;
+ 
++    ret = adts_aac_read_stream_params(s, st);
++    if (ret < 0)
++        return ret;
++
+     // LCM of all possible ADTS sample rates
+     avpriv_set_pts_info(st, 64, 1, 28224000);
+ 
